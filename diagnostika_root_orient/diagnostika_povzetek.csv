@@ -1,0 +1,1 @@
+file,N_frames,duration_s,n_outliers,n_outliers_first10frames,n_outliers_last10frames,n_outliers_middle,first_outlier_frame,last_outlier_frame,omega_median_dps,omega_p95_dps,omega_max_dps
