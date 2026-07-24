@@ -3,7 +3,7 @@ asymmetry_features.py
 =====================
 Asimetrija giba (Movement Asymmetry — AI).
 
-Klinično ozadje
+Klinično ozadje   
 ---------------
 Vsak hoteni gib ima dve fazi:
   - pospeševanje (acc): od začetka giba do vrha hitrosti

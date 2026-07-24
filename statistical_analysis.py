@@ -2,14 +2,16 @@
 statistical_analysis.py
 =======================
 Statistical pipeline for comparing Dyn-HaMR kinematic features
-with clinical scores (EDSS, CogEval) — same methodology as Zajc et al.
+with clinical scores (EDSS, CogEval) — methodology aligned with
+the reference patient-level analysis (Žan) and Zajc et al.
 
 Steps:
   1. Preprocessing (log, z-norm, remove correlated)
-  2. Spearman correlation + FDR correction
-  3. Ordinal logistic regression (EDSS)
-  4. Linear regression (CogEval)
-  5. Visualization of regression weights
+  2. Patient-level aggregation (mean per patient)
+  3. Spearman correlation + FDR correction
+  4. Ordinal logistic regression (EDSS, raw ordinal values — no binning)
+  5. Linear regression (CogEval)
+  6. Visualization of regression weights
 
 Usage:
   python statistical_analysis.py
@@ -21,6 +23,8 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from scipy.stats import spearmanr
 from statsmodels.stats.multitest import multipletests
+from statsmodels.miscmodels.ordinal_model import OrderedModel
+import statsmodels.api as sm
 import warnings
 import os
 warnings.filterwarnings("ignore")
@@ -28,9 +32,25 @@ warnings.filterwarnings("ignore")
 # ── PATHS ─────────────────────────────────────────────────────────────────────
 INPUT_CSV  = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_s_klinicnimi.csv"
 OUTPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\statistics"
+MIN_N      = 30   # minimalno število pacientov na značilko (usklajeno z referenco)
 # ─────────────────────────────────────────────────────────────────────────────
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+# ============================================================================
+# 0. HELPERS
+# ============================================================================
+def normalize_sex(value):
+    """Robustna normalizacija spola v {0.0, 1.0, NaN} -- sprejme vec zapisov."""
+    if pd.isna(value):
+        return np.nan
+    text = str(value).strip().upper()
+    if text in {"F", "FEMALE", "WOMAN", "W", "Ž", "ŽENSKA"}:
+        return 1.0
+    if text in {"M", "MALE", "MAN", "MOŠKI"}:
+        return 0.0
+    return np.nan
 
 
 # ============================================================================
@@ -40,24 +60,19 @@ def prepare_data(csv_path):
     df = pd.read_csv(csv_path)
     print(f"Loaded {len(df)} rows, {len(df.columns)} columns")
 
-    # Select kinematic feature columns only
     exclude_suffixes = (
-    "_warning_short_signal", "__tremor_band_hz", "__n_frames",
-    "__v_max_ms", "__n_submovements_used", "__normalized",
-    "__hand_length_m", "__pause_threshold", "__peak_speed",
-    "__signal_duration_s", "test_start_frame", "test_end_frame",
-    # Segmentni metapodatki
-    "__seg1_mean_speed", "__seg2_mean_speed", "__seg3_mean_speed",
-    "__seg1_pause_count", "__seg2_pause_count", "__seg3_pause_count",
-    # Pause diagnostika
-    "_pause_threshold", "_peak_speed_p95", "_peak_speed_p99",
-    "_n_peaks_found", "_n_valleys_found",
-    "_threshold_as_pct_of_peak", "_pct_below_threshold", "_n_below_frames",
-    # Normalizacijski parametri — ne kinematični biomarkerji
-    "_hand_length_m"
-      # nove pause diagnostike (sicer se prikradejo med znacilnice)
-    "_spatial_threshold_m", "_min_pause_frames", "_critical_drift_speed",
-    "_max_pause_dispersion_m", "_n_pauses"
+        "_warning_short_signal", "__tremor_band_hz", "__n_frames",
+        "__v_max_ms", "__n_submovements_used", "__normalized",
+        "__hand_length_m", "__pause_threshold", "__peak_speed",
+        "__signal_duration_s", "test_start_frame", "test_end_frame",
+        "__seg1_mean_speed", "__seg2_mean_speed", "__seg3_mean_speed",
+        "__seg1_pause_count", "__seg2_pause_count", "__seg3_pause_count",
+        "_pause_threshold", "_peak_speed_p95", "_peak_speed_p99",
+        "_n_peaks_found", "_n_valleys_found",
+        "_threshold_as_pct_of_peak", "_pct_below_threshold", "_n_below_frames",
+        "_hand_length_m",
+        "_spatial_threshold_m", "_min_pause_frames", "_critical_drift_speed",
+        "_max_pause_dispersion_m", "_n_pauses"
     )
     feat_cols = [c for c in df.columns
                  if c.startswith("hand_") and
@@ -67,13 +82,46 @@ def prepare_data(csv_path):
     clinical = ["edss", "cogeval", "age", "sex"]
     df_work = df[["file", "patient_id"] + feat_cols + clinical].copy()
 
-    # Sex → numeric
-    df_work["sex_num"] = (df_work["sex"].str.lower() == "female").astype(float)
+    df_work["sex_bin"] = df_work["sex"].apply(normalize_sex)
+    df_work["age"] = pd.to_numeric(df_work["age"], errors="coerce")
+    df_work["edss"] = pd.to_numeric(df_work["edss"], errors="coerce")
+    df_work["cogeval"] = pd.to_numeric(df_work["cogeval"], errors="coerce")
 
     print(f"Kinematic features: {len(feat_cols)}")
     print(f"With EDSS:    {df_work['edss'].notna().sum()}")
     print(f"With CogEval: {df_work['cogeval'].notna().sum()}")
     return df_work, feat_cols
+
+
+# ============================================================================
+# 1b. PATIENT-LEVEL AGGREGATION
+# ============================================================================
+def aggregate_by_patient(df, feat_cols):
+    """
+    Ce ima posamezen pacient vec vrstic (npr. vec ponovitev 9HPT), povprecimo
+    znacilnice na nivoju pacienta pred regresijo, da ne krsimo predpostavke
+    neodvisnosti opazovanj (psevdo-replikacija). Klinicne spremenljivke
+    (edss, cogeval, age, sex_bin) so za istega pacienta konstantne, zato jih
+    vzamemo z "first".
+    """
+    n_before = len(df)
+    dup_patients = df["patient_id"].duplicated().sum()
+
+    if dup_patients == 0:
+        print("\nAgregacija po pacientu: ni potrebna (1 vrstica na pacienta).")
+        return df.copy()
+
+    agg_dict = {c: "mean" for c in feat_cols}
+    agg_dict.update({
+        "edss": "first", "cogeval": "first",
+        "age": "first", "sex_bin": "first", "sex": "first"
+    })
+    df_agg = df.groupby("patient_id", as_index=False).agg(agg_dict)
+
+    print(f"\nAgregacija po pacientu:")
+    print(f"  Vrstice pred agregacijo: {n_before}")
+    print(f"  Pacienti (po agregaciji): {len(df_agg)}")
+    return df_agg
 
 
 # ============================================================================
@@ -85,8 +133,7 @@ def preprocess(df, feat_cols, spearman_thresh=0.9):
 
     for col in feat_cols:
         df_proc[col] = pd.to_numeric(df_proc[col], errors="coerce")
-        
-    # Log-transform positively skewed features
+
     for col in feat_cols:
         vals = df_proc[col].dropna()
         if len(vals) == 0:
@@ -94,18 +141,15 @@ def preprocess(df, feat_cols, spearman_thresh=0.9):
         if vals.min() > 0 and vals.skew() > 1:
             df_proc[col] = np.log1p(df_proc[col])
 
-    # Z-normalise
     for col in feat_cols:
         mu = df_proc[col].mean()
         sd = df_proc[col].std()
         if sd > 0:
             df_proc[col] = (df_proc[col] - mu) / sd
 
-    # Remove columns with >50% missing
     valid = [c for c in feat_cols if df_proc[c].isna().mean() < 0.5]
     removed_nan = len(feat_cols) - len(valid)
 
-    # Remove highly correlated (Spearman |r| > threshold)
     corr_matrix = df_proc[valid].corr(method="spearman").abs()
     upper = corr_matrix.where(
         np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
@@ -169,34 +213,28 @@ def spearman_analysis(df, feat_cols, target, output_name):
 # 4. REGRESSION MODELS
 # ============================================================================
 def regression_edss(df, feat_cols):
-    """Ordinal logistic regression for EDSS."""
-    try:
-        from statsmodels.miscmodels.ordinal_model import OrderedModel
-    except ImportError:
-        print("  Install: pip install statsmodels")
-        return None
-
-    sub = df[df["edss"].notna() & df["age"].notna()].copy()
+    """
+    Ordinal logistic regression for EDSS.
+    Uporabimo SUROVE ordinalne vrednosti EDSS (brez binninga v kategorije) --
+    usklajeno z referencno metodologijo. OrderedModel sam obravnava
+    poljubno stevilo ordinalnih nivojev.
+    """
+    sub = df[df["edss"].notna() & df["age"].notna() & df["sex_bin"].notna()].copy()
     n = len(sub)
-    if n < 20:
-        print(f"  Not enough data for EDSS regression (n={n})")
+    if n < MIN_N:
+        print(f"  Not enough data for EDSS regression (n={n}, potrebno >= {MIN_N})")
         return None
 
-    print(f"\nOrdinal logistic regression — EDSS (n={n}):")
-
-    sub["edss_cat"] = pd.cut(sub["edss"],
-                              bins=[-0.1, 1.5, 3.5, 10],
-                              labels=["low", "medium", "high"])
-    sub = sub.dropna(subset=["edss_cat"])
+    print(f"\nOrdinal logistic regression — EDSS, raw ordinal (n={n}):")
 
     results = []
     for col in feat_cols:
-        s = sub[[col, "edss_cat", "age", "sex_num"]].dropna()
-        if len(s) < 15:
+        s = sub[[col, "edss", "age", "sex_bin"]].dropna()
+        if len(s) < MIN_N or s["edss"].nunique() < 3:
             continue
         try:
-            X = s[["age", "sex_num", col]]
-            model = OrderedModel(s["edss_cat"], X, distr="logit")
+            X = s[["age", "sex_bin", col]]
+            model = OrderedModel(s["edss"], X, distr="logit")
             fit = model.fit(method="bfgs", disp=False)
             results.append({
                 "feature": col,
@@ -208,6 +246,7 @@ def regression_edss(df, feat_cols):
             continue
 
     if not results:
+        print("  Noben model ni konvergiral / premalo unikatnih EDSS vrednosti.")
         return None
 
     res_df = pd.DataFrame(results)
@@ -223,30 +262,29 @@ def regression_edss(df, feat_cols):
 
 
 def regression_cogeval(df, feat_cols):
-    """Linear regression for CogEval."""
-    import statsmodels.api as sm
-
-    sub = df[df["cogeval"].notna() & df["age"].notna()].copy()
+    """Linear regression for CogEval (usklajeno: dodan R^2, prag n>=MIN_N)."""
+    sub = df[df["cogeval"].notna() & df["age"].notna() & df["sex_bin"].notna()].copy()
     n = len(sub)
-    if n < 15:
-        print(f"  Not enough data for CogEval regression (n={n})")
+    if n < MIN_N:
+        print(f"  Not enough data for CogEval regression (n={n}, potrebno >= {MIN_N})")
         return None
 
     print(f"\nLinear regression — CogEval (n={n}):")
 
     results = []
     for col in feat_cols:
-        s = sub[[col, "cogeval", "age", "sex_num"]].dropna()
-        if len(s) < 10:
+        s = sub[[col, "cogeval", "age", "sex_bin"]].dropna()
+        if len(s) < MIN_N:
             continue
         try:
-            X = sm.add_constant(s[["age", "sex_num", col]])
+            X = sm.add_constant(s[["age", "sex_bin", col]])
             model = sm.OLS(s["cogeval"], X).fit()
             results.append({
                 "feature": col,
                 "coef": model.params[col],
                 "p": model.pvalues[col],
-                "n": len(s)
+                "n": len(s),
+                "r2": model.rsquared
             })
         except Exception:
             continue
@@ -341,8 +379,9 @@ if __name__ == "__main__":
     print("STATISTICAL ANALYSIS — Dyn-HaMR kinematics vs EDSS/CogEval")
     print("=" * 60)
 
-    df, feat_cols            = prepare_data(INPUT_CSV)
-    df_proc, final_feats     = preprocess(df, feat_cols)
+    df, feat_cols        = prepare_data(INPUT_CSV)
+    df_pat               = aggregate_by_patient(df, feat_cols)
+    df_proc, final_feats = preprocess(df_pat, feat_cols)
 
     res_sp_edss    = spearman_analysis(df_proc, final_feats, "edss",    "edss")
     res_sp_cogeval = spearman_analysis(df_proc, final_feats, "cogeval", "cogeval")
