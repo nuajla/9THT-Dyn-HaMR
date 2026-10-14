@@ -1,0 +1,2 @@
+file,error
+patient_196camP_2_20231109_11_27_02_000300_world_results.npz,"No eligible hand slot passed QC for patient_196camP_2_20231109_11_27_02_000300_world_results. Expected='right' (patient_protocol); slot=1:right,valid=1.000,continuous=1.000,hand_m=0.0548,activity=0.15114,wrist_path_m=4.266,qc=implausible_hand_length"

@@ -10,21 +10,11 @@ Source: pose_body field in Dyn-HaMR .npz output
     Format: axis-angle representation (Rodriguez formula)
 
 MANO joint index mapping (15 joints, 0-indexed):
-    0:  Thumb   CMC   (carpometacarpal)
-    1:  Thumb   MCP   (metacarpophalangeal)
-    2:  Thumb   IP    (interphalangeal)
-    3:  Index   MCP
-    4:  Index   PIP   (proximal interphalangeal)
-    5:  Index   DIP   (distal interphalangeal)
-    6:  Middle  MCP
-    7:  Middle  PIP
-    8:  Middle  DIP
-    9:  Ring    MCP
-    10: Ring    PIP
-    11: Ring    DIP
-    12: Pinky   MCP
-    13: Pinky   PIP
-    14: Pinky   DIP
+    0–2:   Index MCP/PIP/DIP
+    3–5:   Middle MCP/PIP/DIP
+    6–8:   Pinky MCP/PIP/DIP
+    9–11:  Ring MCP/PIP/DIP
+    12–14: Thumb CMC/MCP/IP
 
     Note: wrist orientation is stored separately in root_orient, not here.
 
@@ -54,9 +44,84 @@ References
 """
 
 import numpy as np
-from scipy.fft import fft, fftfreq
+from scipy import signal as scipy_signal
 from sklearn.decomposition import PCA
 from kinematics_base import FPS
+
+
+# ---------------------------------------------------------------------------
+# Canonical MANO_RIGHT mean hand pose (smplx ``hand_mean``, flat_hand_mean=
+# False), shape [15, 3], same joint order as pose_body (Index, Middle,
+# Pinky, Ring, Thumb). Extracted once from MANO_RIGHT.pkl via
+# smplx.MANO(..., is_rhand=True).hand_mean -- a fixed model constant, not
+# patient- or recording-dependent.
+# ---------------------------------------------------------------------------
+HAND_MEAN_RIGHT = np.array([
+    [ 0.1116787121, -0.0428921767,  0.4164418280],
+    [ 0.1088113263,  0.0659856796,  0.7562199831],
+    [-0.0963929668,  0.0909156576,  0.1884592921],
+    [-0.1180950403, -0.0509438515,  0.5295845270],
+    [-0.1436984092, -0.0552417003,  0.7048571110],
+    [-0.0191829167,  0.0923368484,  0.3379135132],
+    [-0.4570329785,  0.1962839514,  0.6254575253],
+    [-0.2146523744,  0.0659982860,  0.5068942308],
+    [-0.3697243631,  0.0603446253,  0.0794902295],
+    [-0.1418696940,  0.0858526304,  0.6355282664],
+    [-0.3033415973,  0.0578809753,  0.6313892007],
+    [-0.1761208922,  0.1320930719,  0.3733545840],
+    [ 0.8509643078, -0.2769227326,  0.0915480703],
+    [-0.4998394251, -0.0265564714, -0.0528808758],
+    [ 0.5355591774, -0.0459610410,  0.2773580253],
+])
+
+
+def canonicalize_pose_body(pose_body, is_right=True):
+    """
+    Put raw Dyn-HaMR pose_body into one unified, right-hand-equivalent
+    angle convention before any D1-D6 angle is extracted.
+
+    hand_mean offset. Dyn-HaMR's pose_body is a DELTA from MANO's mean
+    (relaxed, already slightly flexed) pose, not from a fully extended
+    hand -- confirmed by comparing flat-pose vs mean-pose fingertip-to-
+    wrist distances via forward kinematics (the mean pose is consistently
+    closer to the wrist, i.e. more flexed, for every finger). Without
+    adding it back, D1/D2/D3/D4/DII measure deviation from the average
+    pose, not flexion from extension. HAND_MEAN_RIGHT is the correction.
+
+    No left-hand sign flip. An EARLIER version of this function also
+    negated components 1 and 2 for is_right=False recordings, based on
+    the premise that left-hand pose_body should be interpreted via
+    MANO_LEFT. That premise turned out to be wrong: feeding a left-hand
+    recording's pose_body/root_orient/betas into MANO_RIGHT (not
+    MANO_LEFT) yields anatomically plausible geometry (thumb-index
+    aperture and per-finger tip-to-wrist distances matching the
+    population range), while MANO_LEFT gives a ~2.4x distorted aperture
+    -- confirmed on both left-hand patients, with a symmetric control
+    (feeding a genuine right-hand patient's data through MANO_LEFT
+    reproduces the same distortion). Dyn-HaMR evidently stores pose_body
+    for BOTH hands in right-hand convention (consistent with the common
+    HaMeR-family approach: mirror the image, run a right-hand-only
+    estimator). So pose_body needs no hand-dependent sign correction --
+    only the one correction below, applied uniformly.
+
+    Parameters
+    ----------
+    pose_body : np.ndarray, shape [N_frames, 45]
+    is_right  : bool
+        Unused (kept for call-site/signature stability). pose_body is in
+        right-hand convention regardless of which hand was recorded --
+        see Notes.
+
+    Returns
+    -------
+    np.ndarray, shape [N_frames, 45]
+    """
+    pose = np.asarray(pose_body, dtype=float)
+    pose_3d = pose.reshape(-1, 15, 3).copy()
+
+    pose_3d = pose_3d + HAND_MEAN_RIGHT[np.newaxis, :, :]
+
+    return pose_3d.reshape(pose.shape[0], 45)
 
 
 # ---------------------------------------------------------------------------
@@ -123,25 +188,34 @@ def extract_flexion_angles(pose_body):
     """
     Extract the primary (flexion/extension) axis component for each joint.
 
-    For finger joints, the first component of the axis-angle vector
-    approximates the flexion/extension angle in radians.
-    This is used for ROM, asymmetry, and tremor analysis.
+    Uses axis-angle component 2 (not component 0). Empirically verified on
+    15 sample recordings: per-axis variance share and a per-joint PCA both
+    identify component 2 as the dominant rotation axis for the finger
+    MCP/PIP/DIP joints (e.g. index_PIP: 87.8% of variance on component 2,
+    PCA PC1 68-94% across finger joints), and FK confirms +component 2
+    flexes the joint (for the right hand; see canonicalize_pose_body for
+    the left-hand sign correction, which must be applied to pose_body
+    BEFORE calling this function). The thumb (CMC/MCP/IP) does not have a
+    single dominant axis (PCA PC1 only 59-65%) -- treat D2-D4 for the
+    thumb as an approximation only.
 
     Parameters
     ----------
     pose_body : np.ndarray, shape [N_frames, 45]
+        Already canonicalized (see canonicalize_pose_body) -- right-hand
+        convention, hand_mean added back.
 
     Returns
     -------
     flexion : np.ndarray, shape [N_frames, 15]
-        Primary axis component for each joint [radians].
-        Positive = flexion, negative = extension (approximate).
+        Component-2 axis-angle value for each joint [radians].
+        Positive = flexion, negative = extension.
     """
     N = pose_body.shape[0]
     flexion = np.zeros((N, 15))
 
     for joint in range(15):
-        flexion[:, joint] = pose_body[:, joint * 3]  # first component
+        flexion[:, joint] = pose_body[:, joint * 3 + 2]  # component 2
 
     return flexion
 
@@ -152,11 +226,11 @@ def extract_flexion_angles(pose_body):
 
 # MANO joint names for readable output
 JOINT_NAMES = [
-    'thumb_CMC', 'thumb_MCP', 'thumb_IP',
     'index_MCP', 'index_PIP', 'index_DIP',
     'middle_MCP', 'middle_PIP', 'middle_DIP',
-    'ring_MCP', 'ring_PIP', 'ring_DIP',
     'pinky_MCP', 'pinky_PIP', 'pinky_DIP',
+    'ring_MCP', 'ring_PIP', 'ring_DIP',
+    'thumb_CMC', 'thumb_MCP', 'thumb_IP',
 ]
 
 
@@ -244,11 +318,12 @@ def d2_flexion_extension_asymmetry(pose_body):
 # D3 & D4 — Tremor analysis (thumb MCP, 4–12 Hz band)
 # ---------------------------------------------------------------------------
 
-def d3_d4_tremor_analysis(pose_body, fps=FPS, joint_idx=1):
+def d3_d4_tremor_analysis(pose_body, fps=FPS, joint_idx=13):
     """
     D3 & D4: Tremor power and dominant frequency in the 4–12 Hz band.
 
-    Computed from the angular velocity of the thumb MCP joint (joint 1).
+    Computed from the angular velocity of the thumb MCP joint (joint 13 in
+    MANO hand-pose order).
     The 4–12 Hz band captures physiological and pathological tremor
     characteristic of MS motor dysfunction.
 
@@ -265,8 +340,8 @@ def d3_d4_tremor_analysis(pose_body, fps=FPS, joint_idx=1):
     fps : float
         Frames per second.
     joint_idx : int
-        MANO joint index to analyse. Default: 1 (thumb MCP).
-        Other useful choices: 3 (index MCP), 6 (middle MCP).
+        MANO joint index to analyse. Default: 13 (thumb MCP).
+        Other useful choices: 0 (index MCP), 3 (middle MCP).
 
     Returns
     -------
@@ -314,28 +389,33 @@ def d3_d4_tremor_analysis(pose_body, fps=FPS, joint_idx=1):
 
     segment = angle_series[start:end]
 
-    # Angular velocity [rad/s]
-    omega = np.diff(segment) * fps
+    # Signed angular velocity [rad/s]. Keeping the sign is essential:
+    # taking an absolute magnitude would double oscillation frequencies.
+    omega = np.gradient(segment, 1.0 / fps)
 
-    # Power spectrum
-    N_fft = len(omega)
-    freqs = fftfreq(N_fft, d=1.0 / fps)
-    power = np.abs(fft(omega)) ** 2
-
-    # Keep only positive frequencies
-    pos = freqs > 0
-    freqs_pos = freqs[pos]
-    power_pos = power[pos]
+    # Welch PSD gives power that is comparable across signal lengths.
+    nperseg = min(256, max(8, len(omega) // 4))
+    freqs_pos, power_pos = scipy_signal.welch(
+        omega,
+        fs=fps,
+        window='hann',
+        nperseg=nperseg,
+        noverlap=nperseg // 2,
+        detrend='constant',
+        scaling='density',
+    )
 
     # Tremor band: 4–12 Hz
     tremor_band = (freqs_pos >= 4) & (freqs_pos <= 12)
     # Voluntary movement band: 0–3 Hz
     voluntary_band = (freqs_pos > 0) & (freqs_pos <= 3)
 
-    tremor_power = float(np.sum(power_pos[tremor_band])) \
+    tremor_power = float(np.trapezoid(
+        power_pos[tremor_band], freqs_pos[tremor_band])) \
         if tremor_band.sum() > 0 else np.nan
 
-    voluntary_power = float(np.sum(power_pos[voluntary_band])) \
+    voluntary_power = float(np.trapezoid(
+        power_pos[voluntary_band], freqs_pos[voluntary_band])) \
         if voluntary_band.sum() > 0 else np.nan
 
     if tremor_band.sum() == 0:
@@ -449,20 +529,26 @@ def _find_segments(valid_mask):
 # Aggregate function
 # ---------------------------------------------------------------------------
 
-def compute_joint_angle_features(pose_body, fps=FPS):
+def compute_joint_angle_features(pose_body, fps=FPS, is_right=True):
     """
     Compute all Dyn-HaMR exclusive joint angle features (D1–D6).
 
     Parameters
     ----------
     pose_body : np.ndarray, shape [N_frames, 45]
-        pose_body field from Dyn-HaMR .npz output.
+        Raw pose_body field from Dyn-HaMR .npz output (not yet
+        canonicalized -- this function does that immediately).
     fps : float
+    is_right : bool
+        Whether this recording is of the right hand. See
+        canonicalize_pose_body for why this matters.
 
     Returns
     -------
     dict containing all D1–D6 features.
     """
+    pose_body = canonicalize_pose_body(pose_body, is_right=is_right)
+
     result = {}
     result.update(d1_range_of_motion(pose_body))
     result.update(d2_flexion_extension_asymmetry(pose_body))
@@ -490,11 +576,11 @@ if __name__ == '__main__':
     for joint in range(15):
         freq = 0.5 + joint * 0.1   # different frequency per joint
         amp  = 0.3 + joint * 0.02  # different amplitude per joint
-        # Primary axis (flexion): oscillates
-        pose_body[:, joint * 3]     = amp * np.sin(freq * t)
         # Secondary axes: small values
+        pose_body[:, joint * 3]     = 0.05 * np.random.randn(N)
         pose_body[:, joint * 3 + 1] = 0.05 * np.random.randn(N)
-        pose_body[:, joint * 3 + 2] = 0.05 * np.random.randn(N)
+        # Primary (flexion) axis = component 2: oscillates
+        pose_body[:, joint * 3 + 2] = amp * np.sin(freq * t)
 
     # --- Test 1: ROM ---
     rom = d1_range_of_motion(pose_body)
@@ -516,9 +602,9 @@ if __name__ == '__main__':
     # Add 8 Hz tremor to thumb MCP
     tremor_signal = 0.05 * np.sin(2 * np.pi * 8 * t / fps * fps)
     pose_body_tremor = pose_body.copy()
-    pose_body_tremor[:, 3] += tremor_signal  # thumb MCP primary axis
+    pose_body_tremor[:, 13 * 3 + 2] += tremor_signal  # thumb MCP, component 2
 
-    tremor = d3_d4_tremor_analysis(pose_body_tremor, fps, joint_idx=1)
+    tremor = d3_d4_tremor_analysis(pose_body_tremor, fps, joint_idx=13)
     print(f"Test 3: Tremor analysis (8 Hz signal injected)")
     print(f"  D3 tremor power : {tremor['D3_tremor_power_thumb_MCP']:.4f} rad²/s²")
     print(f"  D4 tremor freq  : {tremor['D4_tremor_freq_thumb_MCP']:.2f} Hz  (expected ≈ 8 Hz)")
@@ -531,7 +617,7 @@ if __name__ == '__main__':
     base_signal = np.sin(t)
     pose_corr = np.zeros((N, 45))
     for joint in range(15):
-        pose_corr[:, joint * 3] = base_signal + 0.01 * np.random.randn(N)
+        pose_corr[:, joint * 3 + 2] = base_signal + 0.01 * np.random.randn(N)
 
     syn_high = d5_d6_finger_synergies(pose_corr)
 

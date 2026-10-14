@@ -149,13 +149,12 @@ def r2_directional_variability(smoothed_points, fps=FPS):
     # Use raw differences (direction vectors), not smoothed derivatives
     # to capture the actual step-by-step direction
     valid_mask = ~np.any(np.isnan(smoothed_points), axis=1)
-    valid_points = smoothed_points[valid_mask]
-
-    if len(valid_points) < 2:
+    if valid_mask.sum() < 2:
         return np.nan
 
-    # Step vectors between consecutive valid frames
-    steps = np.diff(valid_points, axis=0)          # [N-1, 3]
+    # Use only adjacent valid frames; never bridge a tracking gap.
+    adjacent_valid = valid_mask[:-1] & valid_mask[1:]
+    steps = np.diff(smoothed_points, axis=0)[adjacent_valid]
     magnitudes = np.linalg.norm(steps, axis=1)     # [N-1]
 
     # Exclude stationary frames (no movement → no direction)

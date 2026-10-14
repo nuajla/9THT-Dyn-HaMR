@@ -80,7 +80,7 @@ Literatura
 import numpy as np
 from scipy.stats import linregress
 from kinematics_base import FPS, compute_derivatives
-from pause_features import detect_pauses, PAUSE_ABSOLUTE_THRESHOLD, PAUSE_MIN_FRAMES_DYNHAMR
+from pause_features import detect_pauses, PAUSE_ABSOLUTE_THRESHOLD
 
 
 # ---------------------------------------------------------------------------
@@ -133,8 +133,10 @@ def _cv_speed_segment(points, fps):
 
 def _pause_count_segment(points, fps,
                           absolute_threshold=PAUSE_ABSOLUTE_THRESHOLD,
-                          min_frames=PAUSE_MIN_FRAMES_DYNHAMR):
+                          min_frames=None):
     """Število premorov v segmentu."""
+    if min_frames is None:
+        min_frames = max(1, int(round(0.30 * fps)))
     if len(points) < min_frames * 2:
         return 0
     speed         = compute_derivatives(points, fps)['velocity_mag']
@@ -177,7 +179,7 @@ def _sparc_segment(points, fps):
 
 def compute_fatigue_features(smoothed_points, fps=FPS,
                               absolute_threshold=PAUSE_ABSOLUTE_THRESHOLD,
-                              min_frames=PAUSE_MIN_FRAMES_DYNHAMR):
+                              min_frames=None):
     """
     Izračuna vse indikatorje znotraj-testne utruditve (FI1–FI5).
 
@@ -220,6 +222,8 @@ def compute_fatigue_features(smoothed_points, fps=FPS,
     """
     N          = len(smoothed_points)
     duration_s = N / fps
+    if min_frames is None:
+        min_frames = max(1, int(round(0.30 * fps)))
 
     # Preveri minimalno dolžino
     min_total_s  = N_SEGMENTS * MIN_SEGMENT_S

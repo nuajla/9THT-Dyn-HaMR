@@ -225,8 +225,8 @@ def main():
     output_spear = stats_dir / 'plot_spearman_top25.png'
     make_single_plot(
         df_plot_spear,
-        coef_label='Spearman correlation coefficient (r)',
-        title=f'Top {len(df_plot_spear)} features: Spearman correlations with clinical scores',
+        coef_label='Spearmanov korelacijski koeficient (r)',
+        title=f'Najpomembnejših {len(df_plot_spear)} značilnic: Spearmanove korelacije s kliničnimi ocenami',
         output_path=output_spear,
     )
 
@@ -264,8 +264,8 @@ def main():
     output_reg = stats_dir / 'plot_regression_top25.png'
     make_single_plot(
         df_plot_reg,
-        coef_label='Regression coefficient (adjusted for age + sex)',
-        title=f'Top {len(df_plot_reg)} features: Regression coefficients',
+        coef_label='Regresijski koeficient',
+        title=f'Najpomembnejših {len(df_plot_reg)} značilnic: regresijski koeficienti',
         output_path=output_reg,
     )
 

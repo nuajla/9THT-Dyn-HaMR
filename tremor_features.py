@@ -13,9 +13,10 @@ tremorja (4–12 Hz) [4].
 
 Metoda
 ------
-Tremor detektiramo spektralno na signalu hitrosti konice prsta:
+Tremor detektiramo spektralno na predznačenih komponentah hitrosti konice:
 
-1. Izračunamo hitrost |dp/dt| na glajenih koordinatah.
+1. Izračunamo vektorsko hitrost dp/dt. Komponent ne pretvorimo v
+   magnitudo, ker bi absolutna vrednost podvojila frekvenco oscilacije.
 2. PSD (Welchova metoda) — bolje kot navadna FFT za kratke signale [5].
 3. Definiramo frekvenčne pasove:
        gibalni pas   : 0.5–2.0 Hz  (hoteni gibi med 9HPT)
@@ -99,6 +100,20 @@ MIN_DURATION_S  = 5.0           # minimalna dolžina signala za zanesljivo PSD
 # Pomožna funkcija: Welchova PSD
 # ---------------------------------------------------------------------------
 
+def _longest_finite_segment(signal):
+    """Return the longest continuous segment with finite samples."""
+    arr = np.asarray(signal, dtype=float)
+    valid = np.isfinite(arr) if arr.ndim == 1 else np.all(np.isfinite(arr), axis=1)
+    best_start = best_end = start = 0
+    for i, is_valid in enumerate(np.r_[valid, False]):
+        if is_valid:
+            continue
+        if i - start > best_end - best_start:
+            best_start, best_end = start, i
+        start = i + 1
+    return arr[best_start:best_end]
+
+
 def _compute_psd_welch(speed, fps):
     """
     Izračuna PSD (Power Spectral Density) z Welchovo metodo.
@@ -119,7 +134,7 @@ def _compute_psd_welch(speed, fps):
     nperseg = min(256, N//4) zagotavlja razumno frekvenčno ločljivost
     tudi za kratke segmente (~20 s pri 25 fps = 500 vzorcev).
     """
-    speed_clean = np.nan_to_num(speed, nan=0.0)
+    speed_clean = _longest_finite_segment(speed)
     N = len(speed_clean)
 
     # Dolžina okna: kompromis med frekvenčno ločljivostjo in varianso
@@ -133,8 +148,15 @@ def _compute_psd_welch(speed, fps):
         window='hann',
         nperseg=nperseg,
         noverlap=nperseg // 2,
+        detrend='constant',
         scaling='density',
+        axis=0,
     )
+    # For a vector signal, total power is the sum of the PSD of its signed
+    # orthogonal components. This is rotationally invariant and retains the
+    # original oscillation frequency.
+    if psd.ndim == 2:
+        psd = np.sum(psd, axis=1)
     return freqs, psd
 
 
@@ -253,7 +275,7 @@ def tr3_tremor_amplitude(speed, fps=FPS,
     Nyquist pri 25 fps = 12.5 Hz. Zgornja meja pasu 8.0 Hz je
     dovolj pod Nyquistom za stabilen filter.
     """
-    speed_clean = np.nan_to_num(speed, nan=0.0)
+    speed_clean = _longest_finite_segment(speed)
     N = len(speed_clean)
 
     # Minimalno vzorcev za filter 4. reda: vsaj 3x dolžina
@@ -270,11 +292,14 @@ def tr3_tremor_amplitude(speed, fps=FPS,
 
     try:
         sos = scipy_signal.butter(4, [low, high], btype='band', output='sos')
-        filtered = scipy_signal.sosfiltfilt(sos, speed_clean)
+        filtered = scipy_signal.sosfiltfilt(sos, speed_clean, axis=0)
     except Exception:
         return np.nan
 
-    rms = float(np.sqrt(np.mean(filtered ** 2)))
+    if filtered.ndim == 1:
+        rms = float(np.sqrt(np.mean(filtered ** 2)))
+    else:
+        rms = float(np.sqrt(np.mean(np.sum(filtered ** 2, axis=1))))
     return rms
 
 
@@ -319,7 +344,9 @@ def compute_tremor_features(smoothed_points, fps=FPS,
     [3] Grimaldi & Manto. Sensors. 2010;10(2):1399-1422.
     """
     derivs = compute_derivatives(smoothed_points, fps)
-    speed  = derivs['velocity_mag']
+    # Use signed vector components, not speed magnitude. Magnitude rectifies
+    # sinusoidal motion and can turn a true f-Hz tremor into a 2f-Hz peak.
+    speed = derivs['velocity_vec']
 
     N = len(speed)
     duration_s = N / fps

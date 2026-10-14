@@ -21,7 +21,7 @@ from kinematics_base import FPS
 # S1 — Total path length
 # ---------------------------------------------------------------------------
 
-def s1_total_path_length(points, jump_thresh=0.05):
+def s1_total_path_length(points, jump_thresh=None):
     """
     Total arc length of the trajectory brez jump artefaktov.
 
@@ -45,8 +45,11 @@ def s1_total_path_length(points, jump_thresh=0.05):
         return np.nan
     steps = np.diff(points, axis=0)
     distances = np.linalg.norm(steps, axis=1)
-    valid = distances[distances <= jump_thresh]
-    return float(np.nansum(valid))
+    if jump_thresh is not None:
+        distances = np.where(distances <= jump_thresh, distances, np.nan)
+    if not np.any(np.isfinite(distances)):
+        return np.nan
+    return float(np.nansum(distances))
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +191,9 @@ def compute_spatial_features(points, valid=None, fps=FPS):
         'S1_total_path_length': s1_total_path_length(points_masked),
         'S2_workspace_volume':  s2_workspace_volume(points_masked),
         'S3_planarity_index':   s3_planarity_index(points_masked),
-        'S4_duration':          s4_duration(int(valid.sum()), fps),
+        # Duration is elapsed recording time, not detection time. Invalid
+        # tracking frames must not make the performed test artificially short.
+        'S4_duration':          s4_duration(len(points), fps),
     }
 
 

@@ -57,6 +57,8 @@ Outputs (prefix added by process_one_hand):
 import numpy as np
 from scipy.signal import find_peaks
 
+from joint_angle_features import canonicalize_pose_body
+
 
 # ---------------------------------------------------------------------------
 # MANO pose_body joint index mapping
@@ -145,7 +147,8 @@ def _segment_peg_events(thumb_flexion: np.ndarray, fps: float,
 
 
 def compute_digit_independence_features(pose_body: np.ndarray,
-                                         fps: float) -> dict:
+                                         fps: float,
+                                         is_right: bool = True) -> dict:
     """
     Compute Digit Independence Index (DII) features from MANO joint angles.
 
@@ -155,15 +158,26 @@ def compute_digit_independence_features(pose_body: np.ndarray,
     Parameters
     ----------
     pose_body : np.ndarray, shape [N, 45]
-        MANO joint angles in axis-angle format, active test period only.
+        Raw MANO joint angles (axis-angle), active test period only --
+        NOT yet canonicalized; this function does that immediately (see
+        joint_angle_features.canonicalize_pose_body for why: Dyn-HaMR's
+        pose_body is a delta from MANO's mean pose, not from full
+        extension, and left-hand recordings need a component sign flip).
+        DII itself uses the rotation MAGNITUDE (not a signed component),
+        so only the hand_mean correction actually changes its value; the
+        left/right sign flip leaves it unchanged by construction.
     fps : float
         Frames per second.
+    is_right : bool
+        Whether this recording is of the right hand.
 
     Returns
     -------
     dict with keys:
         DII_mean, DII_std, DII_ROM_task, DII_ROM_nontask, DII_overflow_ratio
     """
+    pose_body = canonicalize_pose_body(pose_body, is_right=is_right)
+
     nan_result = {
         'DII_mean':           np.nan,
         'DII_std':            np.nan,

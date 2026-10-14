@@ -39,7 +39,7 @@ from kinematics_base import FPS, compute_derivatives
 SPATIAL_THRESH_M = 0.008   # radij dwell-krogle [m]
 MIN_PAUSE_S      = 0.30    # minimalno trajanje premora [s]
 PALM_FRACTION    = 0.09    # ce podana dolzina dlani: prag = PALM_FRACTION*hand_len
-V_THRESH         = 0.15    # opcijski hitrostni vratar [m/s] (privzeto izklopljen)
+V_THRESH         = 0.02    # hitrostni vratar za mirovanje [m/s]
 
 # Valley (stara metoda — za T4 in druge module)
 VALLEY_FRACTION      = 0.35
@@ -70,13 +70,13 @@ def detect_test_boundaries(speed, fps=FPS,
     thr = activity_threshold_fraction * peak
 
     start = 0
-    for i in range(max(0, N - min_frames)):
+    for i in range(max(0, N - min_frames + 1)):
         if sc[i] > thr and np.mean(sc[i:i + min_frames]) > thr / 2:
             start = i; break
     end = N
     for i in range(N - 1, min_frames, -1):
         if sc[i] > thr and np.mean(sc[i - min_frames:i]) > thr / 2:
-            end = i; break
+            end = i + 1; break
     return start, end
 
 
@@ -103,7 +103,10 @@ def detect_pauses(speed, fps=FPS,
     """Valley-based detekcija na hitrosti. Vrne (list[(start,end)], avg_threshold)."""
     speed_clean = np.nan_to_num(speed, nan=0.0)
     N = len(speed_clean)
-    min_pause_frames = max(1, int(min_pause_s * fps))
+    min_pause_frames = (
+        max(1, int(min_frames)) if min_frames is not None
+        else max(1, int(round(min_pause_s * fps)))
+    )
     if N < 10:
         return [], 0.0
 
@@ -112,7 +115,10 @@ def detect_pauses(speed, fps=FPS,
     min_peak_height = MU_MIN_PEAK_FRACTION * v_max
     min_peak_dist = max(1, int(MU_MIN_DISTANCE_S * fps))
 
-    peak_indices, _ = find_peaks(speed_clean, height=min_peak_height, distance=min_peak_dist)
+    speed_for_peaks = speed_clean.copy()
+    speed_for_peaks[:max(0, int(skip_initial_frames))] = 0.0
+    peak_indices, _ = find_peaks(
+        speed_for_peaks, height=min_peak_height, distance=min_peak_dist)
     if len(peak_indices) < 2:
         return [], 0.0
 
@@ -123,7 +129,12 @@ def detect_pauses(speed, fps=FPS,
         if len(segment) < 3:
             continue
         avg_peak = 0.5 * (speed_clean[lp] + speed_clean[rp])
-        local_thr = valley_fraction * avg_peak
+        if absolute_threshold is not None:
+            local_thr = float(absolute_threshold)
+        elif relative_fraction is not None:
+            local_thr = float(relative_fraction) * avg_peak
+        else:
+            local_thr = valley_fraction * avg_peak
         thresholds.append(local_thr)
         vloc = int(np.argmin(segment))
         if segment[vloc] >= local_thr:
@@ -154,7 +165,7 @@ def detect_dwell_pauses(points, fps=FPS,
                         spatial_thresh=SPATIAL_THRESH_M,
                         min_pause_s=MIN_PAUSE_S,
                         speed=None, v_thresh=V_THRESH,
-                        use_velocity_gate=False):
+                        use_velocity_gate=True):
     """Premor = okno, kjer konica ostane znotraj krogle (radij<=spatial_thresh)
     vsaj min_pause_s. Pocasno gibanje se iz krogle izmakne -> ni premor."""
     points = np.asarray(points, dtype=float)
@@ -168,22 +179,39 @@ def detect_dwell_pauses(points, fps=FPS,
     if use_velocity_gate:
         if speed is None:
             raise ValueError("speed je obvezen, ce use_velocity_gate=True")
-        slow = np.nan_to_num(speed, nan=np.inf) < v_thresh
+        speed_clean = np.nan_to_num(speed, nan=np.inf)
     else:
-        slow = np.ones(N, dtype=bool)
+        speed_clean = None
+
+    # Mark every minimum-duration window that is both spatially compact and
+    # genuinely slow. Taking the union of overlapping qualifying windows
+    # avoids splitting a long dwell into many short pauses.
+    dwell_frames = np.zeros(N, dtype=bool)
+    for start in range(0, N - min_frames_req + 1):
+        end = start + min_frames_req
+        window = points[start:end]
+        if np.any(~np.isfinite(window)):
+            continue
+        if _bounding_radius(window) > spatial_thresh:
+            continue
+        if use_velocity_gate:
+            window_speed = speed_clean[start:end]
+            finite_speed = window_speed[np.isfinite(window_speed)]
+            if len(finite_speed) == 0 or np.median(finite_speed) >= v_thresh:
+                continue
+        dwell_frames[start:end] = True
 
     pauses = []
     i = 0
-    while i <= N - min_frames_req:
-        if not slow[i]:
-            i += 1; continue
-        j = i + 1
-        while j < N and slow[j] and _bounding_radius(points[i:j + 1]) <= spatial_thresh:
-            j += 1
-        if (j - i) >= min_frames_req:
-            pauses.append((i, j)); i = j
-        else:
+    while i < N:
+        if not dwell_frames[i]:
             i += 1
+            continue
+        start = i
+        while i < N and dwell_frames[i]:
+            i += 1
+        if i - start >= min_frames_req:
+            pauses.append((start, i))
     return pauses
 
 
@@ -197,13 +225,23 @@ def compute_pause_features(smoothed_points, fps=FPS,
                            spatial_thresh=SPATIAL_THRESH_M,
                            min_pause_s=MIN_PAUSE_S,
                            hand_length_m=None, palm_fraction=PALM_FRACTION,
-                           use_velocity_gate=False, v_thresh=V_THRESH,
+                           use_velocity_gate=True, v_thresh=V_THRESH,
                            valley_fraction=None, threshold_fraction=None,
                            peak_percentile=None, position_threshold_m=None,
                            pause_window=None, relative_fraction=None):
     smoothed_points = np.asarray(smoothed_points, dtype=float)
     if hand_length_m is not None and hand_length_m > 0:
         spatial_thresh = palm_fraction * float(hand_length_m)
+
+    if position_threshold_m is not None:
+        spatial_thresh = float(position_threshold_m)
+    if pause_window is not None and min_frames is None:
+        min_frames = int(pause_window)
+    if min_frames is not None:
+        min_pause_s = float(min_frames) / fps
+    if absolute_threshold is not None:
+        v_thresh = float(absolute_threshold)
+        use_velocity_gate = True
 
     speed = compute_derivatives(smoothed_points, fps)['velocity_mag']
 
@@ -216,6 +254,19 @@ def compute_pause_features(smoothed_points, fps=FPS,
     points_active = smoothed_points[start:end]
     speed_active = speed[start:end]
     active_duration = max(1, (end - start)) / fps
+
+    relative_gate = (
+        threshold_fraction if threshold_fraction is not None
+        else relative_fraction
+    )
+    if relative_gate is None and valley_fraction is not None:
+        relative_gate = valley_fraction
+    if relative_gate is not None and absolute_threshold is None:
+        percentile = 95 if peak_percentile is None else float(peak_percentile)
+        peak_speed = compute_peak_speed(speed_active, percentile)
+        if np.isfinite(peak_speed):
+            v_thresh = float(relative_gate) * peak_speed
+            use_velocity_gate = True
 
     pauses = detect_dwell_pauses(points_active, fps,
                                  spatial_thresh=spatial_thresh,
@@ -234,7 +285,7 @@ def compute_pause_features(smoothed_points, fps=FPS,
         '_peak_speed_p99':         float(compute_peak_speed(speed_active, 99)),
         '_max_pause_dispersion_m': float(max_disp),
         '_n_pauses':               int(len(pauses)),
-        '_pause_threshold':        0.0,
+        '_pause_threshold':        float(v_thresh) if use_velocity_gate else 0.0,
         '_n_peaks_found':          0,
         '_n_valleys_found':        int(len(pauses)),
     }

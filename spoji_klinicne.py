@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 # ── NASTAVI POTI ──────────────────────────────────────────────────────────────
-FEATURES_CSV  = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features.csv"
+FEATURES_CSV  = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_patients.csv"
 MAPPING_EXCEL = r"C:\Users\ajlan\Downloads\patient_mapping.xlsx"  # <-- POPRAVI IME
 KLINICNI_CSV  = r"C:\Users\ajlan\Desktop\Magistrska naloga\patient_covariates_mean.csv"  # <-- POPRAVI IME
 IZHOD_CSV     = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_s_klinicnimi.csv"

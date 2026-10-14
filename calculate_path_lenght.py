@@ -4,22 +4,23 @@ import pandas as pd
 
 INPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
 OUTPUT_CSV = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\diagnostika_izbira_roke.csv"
+FPS = 25.0
+MAX_SPEED_MPS = 2.0
 
-def compute_valid_mask(points):
+def compute_valid_mask(points, fps=FPS, max_speed_mps=MAX_SPEED_MPS):
     N = len(points)
     valid = ~np.any(np.isnan(points), axis=1)
     if N > 1:
         steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
-        for i in np.where(steps > 0.5)[0]:
+        for i in np.where(steps > max_speed_mps / fps)[0]:
             valid[i + 1] = False
     return valid
 
 def path_length(trans_slot):
     v = compute_valid_mask(trans_slot)
-    pts = trans_slot[v]
-    if len(pts) < 2:
-        return 0.0
-    return float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+    diffs = np.linalg.norm(np.diff(trans_slot, axis=0), axis=1)
+    adjacent_valid = v[:-1] & v[1:]
+    return float(np.sum(diffs[adjacent_valid])) if adjacent_valid.any() else 0.0
 
 files = sorted(glob.glob(os.path.join(INPUT_DIR, "**", "*.npz"), recursive=True))
 if not files:

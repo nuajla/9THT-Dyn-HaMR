@@ -72,7 +72,8 @@ from movement_units_features import detect_movement_units
 # Pomožna funkcija: meje posameznega podgiba
 # ---------------------------------------------------------------------------
 
-def _find_submovement_boundaries(speed, peak_idx):
+def _find_submovement_boundaries(speed, peak_idx, previous_peak=None,
+                                 next_peak=None):
     """
     Za vrh na peak_idx poišče levi in desni lokalni minimum.
 
@@ -91,14 +92,16 @@ def _find_submovement_boundaries(speed, peak_idx):
     """
     N = len(speed)
 
-    # Levo: od 0 ali prejšnjega vrha do peak_idx
-    left_region = speed[:peak_idx]
-    left_min = int(np.argmin(left_region)) if len(left_region) > 0 else 0
+    left_bound = 0 if previous_peak is None else int(previous_peak)
+    right_bound = N - 1 if next_peak is None else int(next_peak)
 
-    # Desno: od peak_idx do N ali naslednjega vrha
-    right_region = speed[peak_idx:]
-    right_min = peak_idx + int(np.argmin(right_region)) \
-        if len(right_region) > 0 else N - 1
+    # Minima are searched only between neighbouring detected peaks. This
+    # keeps each acceleration/deceleration pair local to one submovement.
+    left_region = speed[left_bound:peak_idx + 1]
+    left_min = left_bound + int(np.argmin(left_region))
+
+    right_region = speed[peak_idx:right_bound + 1]
+    right_min = peak_idx + int(np.argmin(right_region))
 
     return left_min, right_min
 
@@ -128,8 +131,11 @@ def _compute_asymmetry_per_peak(speed, fps,
     ai2s   = []
     dt = 1.0 / fps
 
-    for peak_idx in peak_indices:
-        left_min, right_min = _find_submovement_boundaries(speed, peak_idx)
+    for i, peak_idx in enumerate(peak_indices):
+        previous_peak = peak_indices[i - 1] if i > 0 else None
+        next_peak = peak_indices[i + 1] if i + 1 < len(peak_indices) else None
+        left_min, right_min = _find_submovement_boundaries(
+            speed, peak_idx, previous_peak, next_peak)
 
         t_acc = (peak_idx  - left_min)  * dt
         t_dec = (right_min - peak_idx)  * dt

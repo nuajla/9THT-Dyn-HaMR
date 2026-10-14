@@ -27,12 +27,17 @@ from statsmodels.miscmodels.ordinal_model import OrderedModel
 import statsmodels.api as sm
 import warnings
 import os
+
+from patient_identity import apply_patient_identity
 warnings.filterwarnings("ignore")
 
 # ── PATHS ─────────────────────────────────────────────────────────────────────
 INPUT_CSV  = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_s_klinicnimi.csv"
 OUTPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\statistics"
 MIN_N      = 30   # minimalno število pacientov na značilko (usklajeno z referenco)
+# Pricakovano stevilo oseb po izlocitvi druge seje iste osebe (excluded_sessions.csv)
+EXPECTED_N_EDSS     = 168   # Spearman EDSS
+EXPECTED_N_EDSS_REG = 162   # ordinalna regresija EDSS (z age + sex)
 # ─────────────────────────────────────────────────────────────────────────────
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -59,6 +64,7 @@ def normalize_sex(value):
 def prepare_data(csv_path):
     df = pd.read_csv(csv_path)
     print(f"Loaded {len(df)} rows, {len(df.columns)} columns")
+    df = apply_patient_identity(df)
 
     exclude_suffixes = (
         "_warning_short_signal", "__tremor_band_hz", "__n_frames",
@@ -74,13 +80,31 @@ def prepare_data(csv_path):
         "_spatial_threshold_m", "_min_pause_frames", "_critical_drift_speed",
         "_max_pause_dispersion_m", "_n_pauses"
     )
+    # QC/procesni metapodatki (ne kinematske znacilnice) -- v trenutnem
+    # vzorcu so vecinoma konstantni (npr. fps_used=25 za vse), kar spearmanr
+    # vrne kot NaN in podre FDR korekcijo za VSE znacilnice naenkrat
+    # (en sam NaN v multipletests() pokvari cel izhodni vektor). Enaka
+    # izkljucitev kot v Referencne krivulje/gamlss_features_normative.py.
+    exclude_prefixes = (
+        "hand_selection_",
+        "hand_processing_",
+        "hand_sg_",
+        "hand_straightness_window_",
+        "hand_max_interpolation_",
+    )
+    exclude_exact = {
+        "hand_thumb_valid_raw_fraction",
+        "hand_index_valid_raw_fraction",
+    }
     feat_cols = [c for c in df.columns
                  if c.startswith("hand_") and
                  "__" not in c and
-                 not any(c.endswith(s) for s in exclude_suffixes)]
+                 not any(c.endswith(s) for s in exclude_suffixes) and
+                 not c.startswith(exclude_prefixes) and
+                 c not in exclude_exact]
 
     clinical = ["edss", "cogeval", "age", "sex"]
-    df_work = df[["file", "patient_id"] + feat_cols + clinical].copy()
+    df_work = df[["file", "patient_id", "patient_key"] + feat_cols + clinical].copy()
 
     df_work["sex_bin"] = df_work["sex"].apply(normalize_sex)
     df_work["age"] = pd.to_numeric(df_work["age"], errors="coerce")
@@ -102,10 +126,11 @@ def aggregate_by_patient(df, feat_cols):
     znacilnice na nivoju pacienta pred regresijo, da ne krsimo predpostavke
     neodvisnosti opazovanj (psevdo-replikacija). Klinicne spremenljivke
     (edss, cogeval, age, sex_bin) so za istega pacienta konstantne, zato jih
-    vzamemo z "first".
+    vzamemo z "first". Grupiramo po kanonicni identiteti osebe (patient_key
+    iz patient_identity.py), ne po patient_id (ta je enolicen po konstrukciji).
     """
     n_before = len(df)
-    dup_patients = df["patient_id"].duplicated().sum()
+    dup_patients = df["patient_key"].duplicated().sum()
 
     if dup_patients == 0:
         print("\nAgregacija po pacientu: ni potrebna (1 vrstica na pacienta).")
@@ -116,7 +141,7 @@ def aggregate_by_patient(df, feat_cols):
         "edss": "first", "cogeval": "first",
         "age": "first", "sex_bin": "first", "sex": "first"
     })
-    df_agg = df.groupby("patient_id", as_index=False).agg(agg_dict)
+    df_agg = df.groupby("patient_key", as_index=False).agg(agg_dict)
 
     print(f"\nAgregacija po pacientu:")
     print(f"  Vrstice pred agregacijo: {n_before}")
@@ -190,9 +215,23 @@ def spearman_analysis(df, feat_cols, target, output_name):
         return pd.DataFrame()
 
     res_df = pd.DataFrame(results)
-    _, p_fdr, _, _ = multipletests(res_df["p"], method="fdr_bh")
-    res_df["p_fdr"] = p_fdr
-    res_df["significant_fdr"] = p_fdr < 0.05
+
+    # En sam NaN p (npr. iz konstantne znacilnice brez variance) podre FDR
+    # korekcijo za VSE znacilnice naenkrat (multipletests razsiri NaN na cel
+    # izhodni vektor). Korekcijo zato izracunamo samo na veljavnih p-jih in
+    # NaN vrstice pustimo kot NaN/neznacilne, namesto da pokvarijo preostale.
+    res_df["p_fdr"] = np.nan
+    valid_p = res_df["p"].notna()
+    if valid_p.any():
+        _, p_fdr_valid, _, _ = multipletests(
+            res_df.loc[valid_p, "p"], method="fdr_bh")
+        res_df.loc[valid_p, "p_fdr"] = p_fdr_valid
+    n_invalid = (~valid_p).sum()
+    if n_invalid > 0:
+        print(f"  Opozorilo: {n_invalid} znacilnic ima NaN p (najverjetneje "
+              f"konstantna vrednost) -- izkljucene iz FDR korekcije.")
+
+    res_df["significant_fdr"] = res_df["p_fdr"] < 0.05
     res_df["significant_uncorrected"] = res_df["p"] < 0.05
     res_df = res_df.sort_values("p_fdr")
 
@@ -354,8 +393,8 @@ def plot_regression_weights(res_edss, res_cogeval):
     ax.set_yticks(y)
     ax.set_yticklabels(labels, fontsize=8)
     ax.axvline(0, color="black", linewidth=0.8)
-    ax.set_xlabel("Regression weight")
-    ax.set_title("Regression weights of kinematic parameters\n(* = FDR < 0.05)")
+    ax.set_xlabel("Regresijski koeficient")
+    ax.set_title("Regresijski koeficienti kinematskih parametrov\n(* = FDR < 0,05)")
 
     legend = []
     if res_edss is not None:
@@ -382,6 +421,17 @@ if __name__ == "__main__":
     df, feat_cols        = prepare_data(INPUT_CSV)
     df_pat               = aggregate_by_patient(df, feat_cols)
     df_proc, final_feats = preprocess(df_pat, feat_cols)
+
+    n_edss     = int(df_proc["edss"].notna().sum())
+    n_edss_reg = int((df_proc["edss"].notna() & df_proc["age"].notna()
+                      & df_proc["sex_bin"].notna()).sum())
+    n_cog      = int(df_proc["cogeval"].notna().sum())
+    n_cog_reg  = int((df_proc["cogeval"].notna() & df_proc["age"].notna()
+                      & df_proc["sex_bin"].notna()).sum())
+    assert n_edss == EXPECTED_N_EDSS, f"EDSS korelacija: n={n_edss}, pricakovano {EXPECTED_N_EDSS}"
+    assert n_edss_reg == EXPECTED_N_EDSS_REG, f"EDSS regresija: n={n_edss_reg}, pricakovano {EXPECTED_N_EDSS_REG}"
+    print(f"\nKontrola n: EDSS korelacija {n_edss}, EDSS regresija {n_edss_reg}, "
+          f"CogEval korelacija {n_cog}, CogEval regresija {n_cog_reg}")
 
     res_sp_edss    = spearman_analysis(df_proc, final_feats, "edss",    "edss")
     res_sp_cogeval = spearman_analysis(df_proc, final_feats, "cogeval", "cogeval")

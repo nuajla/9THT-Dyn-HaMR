@@ -1,32 +1,21 @@
 """
-spm_visualisation_improved.py
+spm_visualisation_v3.py
 =============================
 
-Improved statistical hand mesh visualisation for MS analysis.
+Localized statistical hand-mesh visualisation for MS analysis.
 
-Main improvements (v2 - popravljeno po code review):
-------------------------------------------------------
-✓ Continuous effect-size map (not binary thresholded map)
-✓ Effect-size visualization (Cohen-like standardized difference)
-✓ Significance encoded as dual-mesh overlay (NaN-masked), NE kot opacity
-  -> odpravlja transparency-sorting artefakte (prekrivanje na samo-
-     prekrivajoči se geometriji roke)
-✓ Laplacian spatial smoothing PO TOPOLOGIJI MREŽE (namesto 1D gaussian
-  po naključnem vertex-indeksu)
-✓ Median-based group difference (robust to outliers)
-✓ Auto-fit kamera (razdalja izračunana iz dejanske velikosti mreže)
-✓ Popravljen pid-matching bug (regex namesto fiksnega string slice-a)
-✓ Diagnostični izpis nekorigiranih p-vrednosti (p<0.05 pred FDR)
-✓ Cleaner PyVista rendering, manj besedila na sliki
-✓ Better statistical consistency with Mann-Whitney U
+The motion feature is calculated inside the clinical task window and in the
+wrist coordinate system, so camera-space translation and rotation are not
+misinterpreted as finger motion. At each vertex, a partial Spearman association
+with clinical severity is estimated while controlling for the patient's global
+mean local motion. Benjamini-Hochberg FDR is used across vertices.
 
 Interpretation:
 ---------------
-RED  = reduced movement in impaired group
-BLUE = increased movement in impaired group
-Siva/nevidna regija = ni statistično značilno (FDR >= 0.05)
+RED  = stronger association between worse clinical status and reduced motion
+BLUE = stronger association between worse clinical status and increased motion
+BLACK BOUNDARY = vertex cluster with FDR q < 0.05
 
-Author: Ajlan
 """
 
 import re
@@ -35,10 +24,12 @@ import pandas as pd
 import torch
 import smplx
 from pathlib import Path
-from scipy.stats import mannwhitneyu
+from scipy.stats import rankdata, spearmanr, t as student_t
 from statsmodels.stats.multitest import multipletests
 import warnings
 import os
+
+from patient_identity import apply_patient_identity
 
 warnings.filterwarnings("ignore")
 
@@ -46,25 +37,29 @@ warnings.filterwarnings("ignore")
 # PATHS
 # =============================================================================
 NPZ_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
-CLINICAL_CSV = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_z_klinicnimi.csv"
+CLINICAL_CSV = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_s_klinicnimi.csv"
 MANO_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\mano"
 OUTPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\spm"
 
 # =============================================================================
 # PARAMETERS
 # =============================================================================
-EDSS_LOW_MAX = 1.5
-EDSS_HIGH_MIN = 3.5
-
-COGEVAL_LOW_MAX = -1.0
-COGEVAL_HIGH_MIN = 0.0
-
-JUMP_THRESH = 0.05
+JUMP_THRESH = 0.05          # 5 cm/frame in local coordinates
 BATCH_SIZE = 50
+FPS = 25                    # vzorcevalna frekvenca videa
+CACHE_VERSION = "local_motion_v1"
+RHO_LIMIT = 0.45            # fixed scale so EDSS and CogEval are comparable
 
 ALPHA = 0.05
 
-NORMALIZE_PER_PATIENT = True
+# Minimalno število pacientov z veljavno vrednostjo, da korelacijo sploh
+# izračunamo (ne gre za skupinsko delitev, samo za smiselnost statistike)
+MIN_N = 10
+
+# Normalizacija: delimo z TRAJANJEM (m -> m/s), da so primerljivi
+# posnetki razlicnih dolzin. NE delimo s povprecjem vertexov (ker to
+# unici med-pacientno varianco, ki korelira z EDSS).
+NORMALIZE_BY_DURATION = True
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -72,10 +67,12 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # MANO FORWARD KINEMATICS
 # =============================================================================
 def run_mano(pose_body, root_orient, trans, betas, is_right):
-
-    model_file = Path(MANO_DIR) / (
-        "MANO_RIGHT.pkl" if is_right else "MANO_LEFT.pkl"
-    )
+    # Always MANO_RIGHT: Dyn-HaMR stores pose_body/root_orient/betas in
+    # right-hand convention for both hands (confirmed empirically via FK --
+    # see compute_all_features.run_forward_kinematics docstring). Using
+    # MANO_LEFT for is_right=False recordings produces an anatomically
+    # distorted mesh (~2.4x inflated thumb-index aperture).
+    model_file = Path(MANO_DIR) / "MANO_RIGHT.pkl"
 
     N = len(pose_body)
     all_verts = []
@@ -94,26 +91,26 @@ def run_mano(pose_body, root_orient, trans, betas, is_right):
 
         with torch.no_grad():
 
+            # Reconstruct in the wrist coordinate system. Estimated root
+            # transforms contain camera-space hand/arm motion, which must not
+            # be interpreted as motion of individual fingers.
+            local_root_orient = torch.zeros((b, 3), dtype=torch.float32)
+            local_trans = torch.zeros((b, 3), dtype=torch.float32)
+
             out = model(
                 betas=torch.tensor(
                     betas,
                     dtype=torch.float32
                 ).unsqueeze(0).expand(b, -1),
 
-                global_orient=torch.tensor(
-                    root_orient[s:e],
-                    dtype=torch.float32
-                ),
+                global_orient=local_root_orient,
 
                 hand_pose=torch.tensor(
                     pose_body[s:e],
                     dtype=torch.float32
                 ),
 
-                transl=torch.tensor(
-                    trans[s:e],
-                    dtype=torch.float32
-                ),
+                transl=local_trans,
 
                 return_verts=True,
             )
@@ -141,23 +138,22 @@ def vertex_path_length(verts):
         axis=2
     )
 
-    # Remove unrealistic jumps
-    wrist_steps = np.linalg.norm(
-        np.diff(verts[:, 0, :], axis=0),
-        axis=1
-    )
-
-    diffs[wrist_steps > JUMP_THRESH] = 0.0
+    # Pose failures can affect fingers without moving the wrist. Reject a
+    # transition when the robust upper tail of vertex displacement is extreme.
+    frame_step_p95 = np.percentile(diffs, 95, axis=1)
+    diffs[frame_step_p95 > JUMP_THRESH] = 0.0
 
     path_length = diffs.sum(axis=0)
 
-    # Normalize per patient
-    if NORMALIZE_PER_PATIENT:
-
-        mean_motion = path_length.mean()
-
-        if mean_motion > 1e-8:
-            path_length = path_length / mean_motion
+    # Normalizacija z TRAJANJEM posnetka (m -> m/s), da so posnetki
+    # razlicnih dolzin primerljivi. NE delimo s povprecjem vertexov,
+    # ker bi s tem unicili med-pacientno varianco (absolutni obseg
+    # gibanja), ki je kljucna za korelacijo z EDSS.
+    if NORMALIZE_BY_DURATION:
+        n_steps = len(verts) - 1
+        duration = n_steps / FPS
+        if duration > 0:
+            path_length = path_length / duration
 
     return path_length
 
@@ -165,7 +161,7 @@ def vertex_path_length(verts):
 # =============================================================================
 # LOAD NPZ
 # =============================================================================
-def load_npz(path):
+def load_npz(path, active_slot_idx=None, start_frame=None, end_frame=None):
 
     d = np.load(path, allow_pickle=True)
 
@@ -181,11 +177,15 @@ def load_npz(path):
             else ir.flatten()
         )
 
-        idx = (
-            int(np.where(ir_mean > 0.5)[0][0])
-            if any(ir_mean > 0.5)
-            else 0
-        )
+        if active_slot_idx is None or pd.isna(active_slot_idx):
+            idx = int(np.argmax(ir_mean))
+        else:
+            idx = int(active_slot_idx)
+
+        if not 0 <= idx < t.shape[0]:
+            raise IndexError(
+                f"active_slot_idx={idx} is invalid for {t.shape[0]} hand slots"
+            )
 
         trans = t[idx]
         root_orient = d["root_orient"][idx]
@@ -210,6 +210,19 @@ def load_npz(path):
         else pb
     )
 
+    n_frames = len(trans)
+    start = 0 if start_frame is None or pd.isna(start_frame) else int(start_frame)
+    stop = n_frames if end_frame is None or pd.isna(end_frame) else int(end_frame) + 1
+    start = max(0, start)
+    stop = min(n_frames, stop)
+
+    if stop - start < 2:
+        raise ValueError(f"Invalid task window [{start}, {stop}) for {n_frames} frames")
+
+    trans = trans[start:stop]
+    root_orient = root_orient[start:stop]
+    pose_body = pose_body[start:stop]
+
     return (
         trans,
         root_orient,
@@ -226,7 +239,7 @@ def compute_all_patients():
 
     cache_path = os.path.join(
         OUTPUT_DIR,
-        "vertex_cache_improved.npz"
+        f"vertex_cache_{CACHE_VERSION}.npz"
     )
 
     if os.path.exists(cache_path):
@@ -242,10 +255,13 @@ def compute_all_patients():
             cache["cogeval"].tolist(),
         )
 
-    clinical = pd.read_csv(CLINICAL_CSV)
+    clinical = apply_patient_identity(pd.read_csv(CLINICAL_CSV))
 
     clinical["pid"] = clinical["file"].str.extract(
         r"(patient_\d+)"
+    )
+    clinical["file_key"] = clinical["file"].astype(str).map(
+        lambda value: Path(value).stem
     )
 
     npz_files = sorted(
@@ -258,14 +274,10 @@ def compute_all_patients():
     pids = []
     edss_vals = []
     cogeval_vals = []
+    is_right_list = []
 
     for i, npz in enumerate(npz_files):
 
-        # POPRAVEK: regex namesto fiksnega npz.stem[:11]
-        # (stari pristop je pri pacientih z drugim stevilom znamenk
-        #  v imenu (npr. "patient_1" vs "patient_10" vs "patient_100")
-        #  odrezal narobe dolg/kratek niz, kar se ni ujemalo z regex
-        #  ekstrakcijo uporabljeno zgoraj za clinical["pid"])
         m = re.match(r"(patient_\d+)", npz.stem)
 
         if not m:
@@ -273,9 +285,14 @@ def compute_all_patients():
 
         pid = m.group(1)
 
-        row = clinical[
-            clinical["pid"] == pid
-        ]
+        row = clinical[clinical["file_key"] == npz.stem]
+
+        # Safe fallback for older tables: patient-only matching is accepted
+        # only when that patient has exactly one recording.
+        if len(row) == 0:
+            patient_rows = clinical[clinical["pid"] == pid]
+            if len(patient_rows) == 1:
+                row = patient_rows
 
         if len(row) == 0:
             continue
@@ -292,11 +309,20 @@ def compute_all_patients():
             else np.nan
         )
 
-        print(
-            f"[{i+1}/{len(npz_files)}] "
-            f"{pid}  "
-            f"EDSS={edss}  "
-            f"CogEval={cogeval}"
+        active_slot_idx = (
+            row.iloc[0]["active_slot_idx"]
+            if "active_slot_idx" in row.columns
+            else None
+        )
+        start_frame = (
+            row.iloc[0]["hand_test_start_frame"]
+            if "hand_test_start_frame" in row.columns
+            else None
+        )
+        end_frame = (
+            row.iloc[0]["hand_test_end_frame"]
+            if "hand_test_end_frame" in row.columns
+            else None
         )
 
         try:
@@ -307,7 +333,20 @@ def compute_all_patients():
                 pose_body,
                 betas,
                 is_right,
-            ) = load_npz(npz)
+            ) = load_npz(
+                npz,
+                active_slot_idx=active_slot_idx,
+                start_frame=start_frame,
+                end_frame=end_frame,
+            )
+
+            print(
+                f"[{i+1}/{len(npz_files)}] "
+                f"{pid}  "
+                f"EDSS={edss}  "
+                f"CogEval={cogeval}  "
+                f"{'RIGHT' if is_right else 'LEFT'}"
+            )
 
             verts = run_mano(
                 pose_body,
@@ -322,6 +361,7 @@ def compute_all_patients():
             path_lengths.append(pl)
 
             pids.append(pid)
+            is_right_list.append(is_right)
 
             edss_vals.append(
                 float(edss)
@@ -339,12 +379,17 @@ def compute_all_patients():
 
             print(f"ERROR: {e}")
 
+    is_right_arr = np.array(is_right_list)
+    n_left = int((~is_right_arr).sum())
+    print(f"\nActive hands: right={len(is_right_arr) - n_left}, left={n_left}")
+
     np.savez(
         cache_path,
         path_lengths=np.array(path_lengths),
         patient_ids=np.array(pids),
         edss=np.array(edss_vals),
         cogeval=np.array(cogeval_vals),
+        is_right=is_right_arr,
     )
 
     return (
@@ -356,141 +401,87 @@ def compute_all_patients():
 
 
 # =============================================================================
-# EFFECT SIZE
+# VERTEX-WISE CONTINUOUS CORRELATION (namesto group_comparison)
 # =============================================================================
-def compute_effect_size(A, B):
+def _partial_spearman(x, y, covariate):
     """
-    Robust Cohen-like effect size.
-    """
+    Partial Spearman correlation using rank residuals.
 
-    median_diff = (
-        np.median(A, axis=0)
-        - np.median(B, axis=0)
-    )
-
-    pooled_std = (
-        0.5 * (
-            np.std(A, axis=0)
-            + np.std(B, axis=0)
-        )
-        + 1e-8
-    )
-
-    effect = median_diff / pooled_std
-
-    return effect
-
-
-# =============================================================================
-# LAPLACIAN SMOOTHING PO TOPOLOGIJI MREZE
-# =============================================================================
-def laplacian_smooth(values, faces, n_iter=2, alpha=0.5):
-    """
-    Glajenje po dejanskih sosedih na mrezi (faces), ne po nakljucnem
-    vertex-indeksu kot stari gaussian_filter1d.
+    Global motion is included as a covariate instead of being subtracted from
+    every vertex. The latter forces each patient map to sum to zero and can
+    create an artificial wrist-versus-finger contrast.
     """
 
-    neighbors = [set() for _ in range(len(values))]
+    x_rank = rankdata(x)
+    y_rank = rankdata(y)
+    cov_rank = rankdata(covariate)
+    design = np.column_stack([np.ones(len(x_rank)), cov_rank])
 
-    for f in faces:
-        for i in range(3):
-            neighbors[f[i]].update(
-                f[j] for j in range(3) if j != i
-            )
+    x_resid = x_rank - design @ np.linalg.lstsq(design, x_rank, rcond=None)[0]
+    y_resid = y_rank - design @ np.linalg.lstsq(design, y_rank, rcond=None)[0]
 
-    v = values.copy()
+    denom = np.linalg.norm(x_resid) * np.linalg.norm(y_resid)
+    if denom <= np.finfo(float).eps:
+        return 0.0, 1.0
 
-    for _ in range(n_iter):
+    rho = float(np.dot(x_resid, y_resid) / denom)
+    rho = float(np.clip(rho, -1.0, 1.0))
+    degrees_freedom = len(x_rank) - design.shape[1] - 1
 
-        new_v = v.copy()
+    if degrees_freedom <= 0 or abs(rho) >= 1.0:
+        p_value = 0.0 if abs(rho) >= 1.0 else 1.0
+    else:
+        t_stat = rho * np.sqrt(degrees_freedom / (1.0 - rho ** 2))
+        p_value = float(2.0 * student_t.sf(abs(t_stat), degrees_freedom))
 
-        for i, nb in enumerate(neighbors):
-            if nb:
-                new_v[i] = (
-                    (1 - alpha) * v[i]
-                    + alpha * np.mean(v[list(nb)])
-                )
-
-        v = new_v
-
-    return v
+    return rho, p_value
 
 
-# =============================================================================
-# GROUP COMPARISON
-# =============================================================================
-def group_comparison(
-    path_lengths,
-    clinical_vals,
-    low_max,
-    high_min,
-    label,
-    faces,
-):
+def vertex_correlation(path_lengths, clinical_vals, label):
+    """Partial Spearman association at each vertex, controlling global motion."""
 
-    pl = np.array(path_lengths)
-    cv = np.array(clinical_vals)
+    pl = np.array(path_lengths, dtype=float)
+    cv = np.array(clinical_vals, dtype=float)
 
-    mask_A = cv <= low_max
-    mask_B = cv >= high_min
+    valid = ~np.isnan(cv)
 
-    A = pl[mask_A]
-    B = pl[mask_B]
+    pl = pl[valid]
+    cv = cv[valid]
 
     print("\n" + "=" * 60)
     print(label)
     print("=" * 60)
+    print(f"Patients with valid value: n={len(cv)}")
 
-    print(
-        f"Group A (unaffected): n={len(A)}"
-    )
-
-    print(
-        f"Group B (affected):   n={len(B)}"
-    )
-
-    if len(A) < 5 or len(B) < 5:
-
-        print("Not enough patients.")
+    if len(cv) < MIN_N:
+        print(f"Not enough patients (need >= {MIN_N}).")
         return None, None
 
-    # -------------------------------------------------------------------------
-    # EFFECT SIZE
-    # -------------------------------------------------------------------------
-    effect = compute_effect_size(A, B)
+    global_mean = pl.mean(axis=1)  # (n_patients,)
+    r_global, p_global = spearmanr(global_mean, cv)
+    print(f"Global effect (mean path vs {label}): rho={r_global:.4f}, p={p_global:.6f}")
 
-    # -------------------------------------------------------------------------
-    # STATISTICAL TEST
-    # -------------------------------------------------------------------------
-    p_vals = np.array([
-        mannwhitneyu(
-            A[:, v],
-            B[:, v],
-            alternative="two-sided"
-        )[1]
-        for v in range(778)
-    ])
+    n_vertices = pl.shape[1]
 
-    print(f"Uncorrected p<0.05: {(p_vals < 0.05).sum()}/778")
+    rho = np.zeros(n_vertices)
+    p_vals = np.ones(n_vertices)
+
+    for v in range(n_vertices):
+        rho[v], p_vals[v] = _partial_spearman(pl[:, v], cv, global_mean)
+
+    print(f"Uncorrected p<0.05: {(p_vals < 0.05).sum()}/{n_vertices}")
 
     _, p_fdr, _, _ = multipletests(
         p_vals,
         method="fdr_bh"
     )
 
-    # -------------------------------------------------------------------------
-    # SPATIAL SMOOTHING (Laplacian po topologiji mreze)
-    # -------------------------------------------------------------------------
-    effect = laplacian_smooth(effect, faces)
-
     sig_count = (p_fdr < ALPHA).sum()
 
-    print(
-        f"Significant vertices: "
-        f"{sig_count}/778"
-    )
+    print(f"Significant vertices: {sig_count}/{n_vertices}")
+    print(f"max |rho_k|: {np.abs(rho).max():.4f}")
 
-    return effect, p_fdr
+    return rho, p_fdr
 
 
 # =============================================================================
@@ -507,7 +498,9 @@ def get_rest_mesh(is_right=True):
     model = smplx.MANO(
         str(model_file),
         use_pca=False,
-        flat_hand_mean=False,
+        # A neutral open hand keeps fingers from occluding one another. This
+        # changes display geometry only; vertex indices remain unchanged.
+        flat_hand_mean=True,
         batch_size=1,
     )
 
@@ -524,7 +517,7 @@ def get_rest_mesh(is_right=True):
 # VISUALISATION
 # =============================================================================
 def visualise(
-    effect,
+    rho,
     p_fdr,
     verts,
     faces,
@@ -535,7 +528,7 @@ def visualise(
     try:
 
         _visualise_pyvista(
-            effect,
+            rho,
             p_fdr,
             verts,
             faces,
@@ -554,7 +547,7 @@ def visualise(
 # PYVISTA VISUALISATION
 # =============================================================================
 def _visualise_pyvista(
-    effect,
+    rho,
     p_fdr,
     verts,
     faces,
@@ -564,9 +557,6 @@ def _visualise_pyvista(
 
     import pyvista as pv
 
-    # -------------------------------------------------------------------------
-    # PREPARE MESH
-    # -------------------------------------------------------------------------
     faces_pv = np.hstack([
         np.full((len(faces), 1), 3),
         faces
@@ -577,106 +567,97 @@ def _visualise_pyvista(
         faces_pv
     )
 
-    # Smooth geometry
-    mesh = mesh.smooth(
-        n_iter=20,
-        relaxation_factor=0.1
-    )
-
-    # -------------------------------------------------------------------------
-    # DATA
-    # -------------------------------------------------------------------------
-    vmax = np.percentile(
-        np.abs(effect),
-        98
-    )
-
-    mesh["effect"] = effect
-
-    # POPRAVEK: signifikanca zdaj kodirana kot NaN-maskiran overlay,
-    # NE kot per-vertex opacity (stari pristop je povzrocal
-    # transparency-sorting artefakte / "prekrivanje" na samo-
-    # prekrivajoci se geometriji roke)
+    # Positive values consistently mean that local movement is reduced as
+    # clinical severity increases. Show the complete effect map; significance
+    # is an outline, not a hard grey/colour cutoff.
+    mesh["reduced_motion_association"] = -rho
     sig_mask = p_fdr < ALPHA
-    effect_overlay = np.where(sig_mask, effect, np.nan)
-    mesh["effect_overlay"] = effect_overlay
+    mesh["significant"] = sig_mask.astype(np.uint8)
 
-    # -------------------------------------------------------------------------
-    # CAMERA VIEWS - auto-fit razdalja iz dejanske velikosti mreze
-    # -------------------------------------------------------------------------
-    dist = mesh.length * 1.8
+    center = np.asarray(mesh.center)
+    dist = mesh.length * 2.2
+    axis_range = np.ptp(verts, axis=0)
+    aspect_ratio = 1200 / 900
+    front_scale = 1.45 * max(
+        axis_range[2] / 2,
+        axis_range[0] / (2 * aspect_ratio),
+    )
+    lateral_scale = 1.45 * max(
+        axis_range[2] / 2,
+        axis_range[1] / (2 * aspect_ratio),
+    )
 
     camera_positions = {
 
-        "palmar": [
-            (0, 0, dist),
-            (0, 0, 0),
-            (0, 1, 0),
-        ],
+        # A MANO hand lies primarily in the x-z plane; +/-y are the actual
+        # palmar/dorsal directions.
+        "palmar": (
+            [tuple(center + np.array([0, dist, 0])), tuple(center), (0, 0, 1)],
+            front_scale,
+        ),
 
-        "dorsal": [
-            (0, 0, -dist),
-            (0, 0, 0),
-            (0, 1, 0),
-        ],
+        "dorsal": (
+            [tuple(center + np.array([0, -dist, 0])), tuple(center), (0, 0, 1)],
+            front_scale,
+        ),
 
-        "lateral": [
-            (dist, 0, 0),
-            (0, 0, 0),
-            (0, 1, 0),
-        ],
+        "lateral": (
+            [tuple(center + np.array([dist, 0, 0])), tuple(center), (0, 0, 1)],
+            lateral_scale,
+        ),
     }
 
-    # -------------------------------------------------------------------------
-    # RENDER
-    # -------------------------------------------------------------------------
-    for view_name, cam in camera_positions.items():
+    for view_name, (cam, parallel_scale) in camera_positions.items():
 
         pl = pv.Plotter(
             off_screen=True,
-            window_size=(1000, 1000)
+            window_size=(1200, 900)
         )
 
-        pl.enable_depth_peeling(number_of_peels=8, occlusion_ratio=0.0)
         pl.set_background("white")
 
-        # 1) Osnovna siva roka (vedno neprozorna, brez transparency artefaktov)
         pl.add_mesh(
             mesh,
-            color="whitesmoke",
-            smooth_shading=True,
-            show_scalar_bar=False,
-        )
-
-        # 2) Barvni overlay SAMO na signifikantnih vertexih (NaN se ne renderira)
-        pl.add_mesh(
-            mesh,
-            scalars="effect_overlay",
+            scalars="reduced_motion_association",
             cmap="coolwarm",
-            clim=[-vmax, vmax],
-            nan_opacity=0,
+            clim=[-RHO_LIMIT, RHO_LIMIT],
             smooth_shading=True,
             scalar_bar_args={
 
                 "title":
-                    "Effect size\n"
-                    "(reduced <-> increased)",
+                    "Povezanost z zmanjšanim lokalnim gibanjem\n"
+                    "Spearmanova korelacija (-rho)",
 
                 "vertical": True,
-
-                "position_x": 0.85,
-
-                "position_y": 0.2,
-
-                "height": 0.6,
-
-                "width": 0.08,
-
-                "title_font_size": 16,
-
-                "label_font_size": 12,
+                "position_x": 0.84,
+                "position_y": 0.18,
+                "height": 0.65,
+                "width": 0.05,
+                "title_font_size": 11,
+                "label_font_size": 11,
             }
         )
+
+        if sig_mask.any():
+            significant_surface = mesh.threshold(
+                value=0.5,
+                scalars="significant",
+                preference="point",
+                all_scalars=True,
+            ).extract_surface()
+            significance_boundary = significant_surface.extract_feature_edges(
+                boundary_edges=True,
+                feature_edges=False,
+                manifold_edges=False,
+                non_manifold_edges=False,
+            )
+            if significance_boundary.n_cells:
+                pl.add_mesh(
+                    significance_boundary,
+                    color="black",
+                    line_width=3,
+                    render_lines_as_tubes=True,
+                )
 
         pl.add_text(
             title,
@@ -685,11 +666,9 @@ def _visualise_pyvista(
             color="black",
         )
 
-        pl.add_axes()
-
         pl.camera_position = cam
-
-        pl.enable_eye_dome_lighting()
+        pl.camera.parallel_projection = True
+        pl.camera.parallel_scale = parallel_scale
 
         out = os.path.join(
             OUTPUT_DIR,
@@ -709,12 +688,9 @@ def _visualise_pyvista(
 if __name__ == "__main__":
 
     print("=" * 60)
-    print("IMPROVED SPM HAND VISUALISATION")
+    print("CONTINUOUS CORRELATION SPM HAND VISUALISATION")
     print("=" * 60)
 
-    # -------------------------------------------------------------------------
-    # LOAD / COMPUTE
-    # -------------------------------------------------------------------------
     (
         path_lengths,
         pids,
@@ -722,82 +698,73 @@ if __name__ == "__main__":
         cogeval_vals,
     ) = compute_all_patients()
 
+    # Predpomnilnik hrani vse seje (po patient_id); v analizo vstopi samo
+    # ena seja na osebo (patient_identity.py / excluded_sessions.csv).
+    included = set(apply_patient_identity(pd.read_csv(CLINICAL_CSV))["patient_id"])
+    keep = np.array([pid in included for pid in pids])
+    path_lengths = np.asarray(path_lengths)[keep]
+    pids = [pid for pid, k in zip(pids, keep) if k]
+    edss_vals = [v for v, k in zip(edss_vals, keep) if k]
+    cogeval_vals = [v for v, k in zip(cogeval_vals, keep) if k]
+    assert len(set(pids)) == len(pids) == len(included), (
+        f"SPM: {len(pids)} sej, pricakovano {len(included)} oseb")
+
     print(
         f"\nTotal patients: "
         f"{len(path_lengths)}"
     )
 
-    # -------------------------------------------------------------------------
-    # REST MESH
-    # -------------------------------------------------------------------------
     verts, faces = get_rest_mesh(
         is_right=True
     )
 
     # -------------------------------------------------------------------------
-    # EDSS
+    # EDSS -- kontinuirana korelacija, vsi pacienti
     # -------------------------------------------------------------------------
-    effect_edss, pfdr_edss = group_comparison(
-
+    rho_edss, pfdr_edss = vertex_correlation(
         path_lengths,
         edss_vals,
-
-        low_max=EDSS_LOW_MAX,
-        high_min=EDSS_HIGH_MIN,
-
-        label="EDSS comparison",
-        faces=faces,
+        label="EDSS severity",
     )
 
-    if effect_edss is not None:
+    if rho_edss is not None:
 
         visualise(
-
-            effect_edss,
+            rho_edss,
             pfdr_edss,
-
             verts,
             faces,
-
             title=(
-                f"Motor disability\n"
-                f"EDSS <= {EDSS_LOW_MAX} vs >= {EDSS_HIGH_MIN}"
+                "Lokalno gibanje prstov glede na stopnjo EDSS\n"
+                   # Black boundary: FDR q < 0.05
             ),
-
-            filename_base="spm_edss_improved",
+            filename_base="spm_edss_local_association",
         )
 
     # -------------------------------------------------------------------------
-    # COGEVAL
+    # CogEval -- kontinuirana korelacija, vsi pacienti
     # -------------------------------------------------------------------------
-    effect_cog, pfdr_cog = group_comparison(
-
+    # Negate CogEval so both analyses use the same direction: a larger
+    # clinical value means worse status.
+    cogeval_severity = -np.asarray(cogeval_vals, dtype=float)
+    rho_cog, pfdr_cog = vertex_correlation(
         path_lengths,
-        cogeval_vals,
-
-        low_max=COGEVAL_LOW_MAX,
-        high_min=COGEVAL_HIGH_MIN,
-
-        label="CogEval comparison",
-        faces=faces,
+        cogeval_severity,
+        label="CogEval impairment (-score)",
     )
 
-    if effect_cog is not None:
+    if rho_cog is not None:
 
         visualise(
-
-            effect_cog,
+            rho_cog,
             pfdr_cog,
-
             verts,
             faces,
-
             title=(
-                f"Cognitive impairment\n"
-                f"CogEval <= {COGEVAL_LOW_MAX} vs >= {COGEVAL_HIGH_MIN}"
+                "Lokalno gibanje prstov glede na kognitivno prizadetost (CogEval)\n"
+                
             ),
-
-            filename_base="spm_cogeval_improved",
+            filename_base="spm_cogeval_local_association",
         )
 
     print("\n" + "=" * 60)

@@ -133,12 +133,12 @@ def _sparc_from_speed(speed_1d: np.ndarray,
     nfft = int(2 ** (np.ceil(np.log2(N)) + padlevel))
 
     # 2) Frequency axis (full spectrum, 0 to fs)
-    freqs = np.arange(0, fps, fps / nfft)
+    freqs = np.fft.rfftfreq(nfft, d=1.0/fps)
 
     # 3) Amplitude spectrum, normalised by its MAXIMUM (not by DC bin!).
     #    Dividing by max ensures Mf is bounded in [0, 1] so the adaptive
     #    amplitude threshold (amp_th = 0.05) is meaningful.
-    Mf = np.abs(np.fft.fft(speed_1d, nfft))
+    Mf = np.abs(np.fft.rfft(speed_1d, nfft))
     max_Mf = np.max(Mf)
     if max_Mf < 1e-12:
         return np.nan
@@ -210,6 +210,16 @@ def _sparc_single(trajectory_3d: np.ndarray,
     float
         SPARC value, or np.nan if degenerate.
     """
+    trajectory_3d = np.asarray(trajectory_3d, dtype=float)
+    valid = np.all(np.isfinite(trajectory_3d), axis=1)
+    best_start = best_end = start = 0
+    for i, is_valid in enumerate(np.r_[valid, False]):
+        if is_valid:
+            continue
+        if i - start > best_end - best_start:
+            best_start, best_end = start, i
+        start = i + 1
+    trajectory_3d = trajectory_3d[best_start:best_end]
     N = len(trajectory_3d)
     if N < _SPARC_MIN_SAMPLES:
         return np.nan

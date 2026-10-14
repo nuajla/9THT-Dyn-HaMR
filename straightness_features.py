@@ -74,7 +74,7 @@ def compute_local_straightness(points, window=STRAIGHTNESS_WINDOW):
       if the hand did not move at all within a window, straightness = NaN.
     """
     N = len(points)
-    n_windows = N - window
+    n_windows = N - window + 1
 
     if n_windows <= 0:
         return np.array([])
@@ -171,13 +171,17 @@ def t3_global_tortuosity(points):
     
     where |p_max - p_min| is the diagonal of the bounding box.
     """
-    valid_points = points[~np.any(np.isnan(points), axis=1)]
+    valid_mask = ~np.any(np.isnan(points), axis=1)
+    valid_points = points[valid_mask]
 
     if len(valid_points) < 2:
         return np.nan
 
     # Numerator: total arc length
-    steps = np.diff(valid_points, axis=0)
+    # Sum only genuinely adjacent valid samples. Compressing out NaNs would
+    # create artificial jumps across tracking gaps.
+    adjacent_valid = valid_mask[:-1] & valid_mask[1:]
+    steps = np.diff(points, axis=0)[adjacent_valid]
     total_length = float(np.sum(np.linalg.norm(steps, axis=1)))
 
     if total_length < 1e-10:

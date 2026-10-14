@@ -41,11 +41,12 @@ from kinematics_base import FPS, compute_derivatives
 # K1 — Mean thumb-index distance
 # ---------------------------------------------------------------------------
 
-def k1_mean_distance(thumb_points, index_points):
+def k1_mean_distance(thumb_points, index_points, hand_length=None):
     """
     K1: Mean Euclidean distance between thumb tip and index fingertip.
 
     K1 = mean(|thumb_t - index_t|)  for all valid frames t
+    (divided by hand_length when provided, see Notes).
 
     Parameters
     ----------
@@ -53,16 +54,21 @@ def k1_mean_distance(thumb_points, index_points):
         Raw / interpolated 3D coordinates of the thumb tip (landmark 4).
     index_points : np.ndarray, shape [N, 3]
         Raw / interpolated 3D coordinates of the index fingertip (landmark 8).
+    hand_length : float or None
+        Hand length [m] for normalisation. If None, K1 is returned in raw
+        metres (not comparable across methods -- see Notes).
 
     Returns
     -------
-    float : mean distance [same units as input]
+    float : mean distance [m, or normalised units if hand_length given]
 
     Notes
     -----
     Frames where either landmark is NaN are excluded.
-    When comparing across methods, normalise by hand length (K1 is scale-
-    dependent; MediaPipe and WiLoR do not share metric scale with stereo).
+    K1 is scale-dependent (MediaPipe and WiLoR do not share metric scale
+    with stereo), so it must be normalised by hand length to be comparable
+    across methods -- same normalisation as GK1 in
+    grasp_kinematics_features.py.
     """
     distances = _compute_distances(thumb_points, index_points)
     valid = distances[~np.isnan(distances)]
@@ -70,7 +76,11 @@ def k1_mean_distance(thumb_points, index_points):
     if len(valid) == 0:
         return np.nan
 
-    return float(np.mean(valid))
+    mean_dist = float(np.mean(valid))
+
+    if hand_length is not None and hand_length > 1e-6:
+        return mean_dist / hand_length
+    return mean_dist
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +166,10 @@ def k3_speed_correlation(thumb_smoothed, index_smoothed, fps=FPS):
     if valid.sum() < 10:
         return np.nan
 
+    if (np.std(thumb_speed[valid]) < 1e-12
+            or np.std(index_speed[valid]) < 1e-12):
+        return np.nan
+
     r, _ = pearsonr(thumb_speed[valid], index_speed[valid])
     return float(r)
 
@@ -192,7 +206,7 @@ def _compute_distances(thumb_points, index_points):
 
 def compute_coordination_features(thumb_raw, index_raw,
                                    thumb_smoothed, index_smoothed,
-                                   fps=FPS):
+                                   fps=FPS, hand_length=None):
     """
     Compute all coordination features (K1–K3).
 
@@ -207,6 +221,10 @@ def compute_coordination_features(thumb_raw, index_raw,
     index_smoothed : np.ndarray, shape [N, 3]
         Smoothed coordinates of index fingertip (for K3).
     fps : float
+    hand_length : float or None
+        Hand length [m] used to normalise K1 (see k1_mean_distance). Same
+        parameter and convention as grasp_kinematics_features.py's GK1, so
+        K1 and GK1 stay on the same (normalised) scale.
 
     Returns
     -------
@@ -214,13 +232,19 @@ def compute_coordination_features(thumb_raw, index_raw,
         'K1_mean_distance'     : float,
         'K2_distance_cv'       : float,
         'K3_speed_correlation' : float,
+        '_normalized'          : bool,
+        '_hand_length_m'       : float or None,
     }
     """
+    normalized = hand_length is not None and hand_length > 1e-6
     return {
-        'K1_mean_distance':     k1_mean_distance(thumb_raw, index_raw),
+        'K1_mean_distance':     k1_mean_distance(thumb_raw, index_raw,
+                                                  hand_length),
         'K2_distance_cv':       k2_distance_cv(thumb_raw, index_raw),
         'K3_speed_correlation': k3_speed_correlation(thumb_smoothed,
                                                       index_smoothed, fps),
+        '_normalized':          normalized,
+        '_hand_length_m':       hand_length,
     }
 
 
@@ -253,6 +277,23 @@ if __name__ == '__main__':
     print(f"  K1 mean distance     : {res1['K1_mean_distance']*100:.2f} cm  (expected ≈ 2 cm)")
     print(f"  K2 distance CV       : {res1['K2_distance_cv']:.4f}  (expected ≈ 0)")
     print(f"  K3 speed correlation : {res1['K3_speed_correlation']:.4f}  (expected ≈ 1)")
+    print(f"  Normalizirano        : {res1['_normalized']}  (expected False, hand_length ni podan)")
+
+    print()
+
+    # --- Test 1b: isto, a z normalizacijo na dolžino dlani (10 cm) ---
+    res1b = compute_coordination_features(
+        thumb1, index1,
+        smooth_trajectory(thumb1), smooth_trajectory(index1),
+        fps, hand_length=0.10
+    )
+    print("Test 1b: Enako, normalizirano na dolžino dlani = 10 cm")
+    print(f"  K1 mean distance     : {res1b['K1_mean_distance']:.4f}  (expected ≈ 0.2, tj. 2cm/10cm)")
+    print(f"  Normalizirano        : {res1b['_normalized']}  (expected True)")
+    assert res1b['_normalized'] is True
+    assert abs(res1b['K1_mean_distance'] - res1['K1_mean_distance'] / 0.10) < 1e-9, \
+        "Normaliziran K1 mora biti enak surovemu K1 / hand_length!"
+    print("  Normalizacija K1 ✓")
 
     print()
 

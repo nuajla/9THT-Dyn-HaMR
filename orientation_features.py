@@ -278,6 +278,22 @@ def compute_orientation_features(root_orient, fps=25.0,
     ro_valid = root_orient[first : last + 1]
     n_valid = len(ro_valid)
     omega_valid = compute_rotation_speed(ro_valid, fps)
+
+    # Remove non-finite frames and both endpoints of every implausible
+    # rotation-speed spike, including spikes in the middle of the recording.
+    clean_frames = np.all(np.isfinite(ro_valid), axis=1)
+    local_spikes = np.where(
+        ~np.isfinite(omega_valid) | (omega_valid >= max_angular_velocity_dps)
+    )[0]
+    clean_frames[local_spikes] = False
+    clean_frames[np.minimum(local_spikes + 1, n_valid - 1)] = False
+    ro_clean = ro_valid[clean_frames]
+    omega_clean = omega_valid[
+        np.isfinite(omega_valid) & (omega_valid < max_angular_velocity_dps)
+    ]
+
+    if len(ro_clean) < max(2, anchor_frames):
+        return out
  
     out['_valid_window_start_frame'] = int(first)
     out['_valid_window_end_frame'] = int(last)
@@ -289,30 +305,30 @@ def compute_orientation_features(root_orient, fps=25.0,
         excluded_mask[first : last] = False
     if excluded_mask.any():
         out['_max_omega_excluded_dps'] = float(np.max(omega_all[excluded_mask]))
-    if len(omega_valid) > 0:
-        out['_max_omega_valid_dps'] = float(np.max(omega_valid))
+    if len(omega_clean) > 0:
+        out['_max_omega_valid_dps'] = float(np.max(omega_clean))
  
     # O1: Karcher mean + dispersion
-    R_mean = mean_rotation(ro_valid)
+    R_mean = mean_rotation(ro_clean)
     geod_dists = np.array([
         geodesic_angle(R_mean, axisangle_to_rotmat(aa))
-        for aa in ro_valid
+        for aa in ro_clean
     ])
     out['O1_orientation_stability'] = float(np.std(geod_dists))
     out['O1_orientation_dispersion_mean'] = float(np.mean(geod_dists))
  
     # O2: drift med Karcher mean sidrnih oken
-    k = max(1, min(anchor_frames, n_valid // 4))
-    R_start = mean_rotation(ro_valid[:k])
-    R_end = mean_rotation(ro_valid[-k:])
+    k = max(1, min(anchor_frames, len(ro_clean) // 4))
+    R_start = mean_rotation(ro_clean[:k])
+    R_end = mean_rotation(ro_clean[-k:])
     out['O2_orientation_drift'] = geodesic_angle(R_start, R_end)
  
     # O3 & O4: kotna hitrost
-    if len(omega_valid) > 0:
-        mean_om = float(np.mean(omega_valid))
-        med_om = float(np.median(omega_valid))
-        std_om = float(np.std(omega_valid))
-        mad_om = float(np.median(np.abs(omega_valid - med_om)))
+    if len(omega_clean) > 0:
+        mean_om = float(np.mean(omega_clean))
+        med_om = float(np.median(omega_clean))
+        std_om = float(np.std(omega_clean))
+        mad_om = float(np.median(np.abs(omega_clean - med_om)))
  
         out['O3_mean_rotation_speed'] = mean_om
         out['O3_median_rotation_speed'] = med_om

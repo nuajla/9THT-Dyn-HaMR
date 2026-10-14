@@ -21,11 +21,16 @@ Pri MS bolnikih so dokumentirane spremembe v kinematiki prijema:
 
 Parametri:
     GK1  Maksimalna apertura [m]
-         Kako široko se roka odpre med 9HPT.
+         Kako široko se roka odpre med 9HPT. Ocenjena kot 95. percentil
+         (ne surov max) - robustno na posamezne frame z napačnim
+         sledenjem.
          Normalizirana na dolžino dlani za primerjavo med metodami.
 
     GK2  Čas do maksimalne aperture [s]
-         Od začetka giba (detekcija po premoru) do GK1.
+         Test je ciklicen (~9 prijemov + ~9 vstavljanj), zato NI čas do
+         enega globalnega vrha cele seje, temveč POVPREČJE trajanja
+         odpiranja (prejšnji lokalni minimum -> naslednji lokalni
+         maksimum aperture) čez vse zaznane posamezne prijeme.
 
     GK3  Apertura ob minimalnem gibanju [m]
          Povprečna apertura med premori (ko je roka pri miru).
@@ -73,14 +78,65 @@ Literatura
 """
 
 import numpy as np
+from scipy.signal import find_peaks
 from scipy.stats import pearsonr
 from kinematics_base import FPS, compute_derivatives
-from pause_features import detect_pauses, PAUSE_ABSOLUTE_THRESHOLD, PAUSE_MIN_FRAMES_DYNHAMR
+from pause_features import detect_pauses, PAUSE_ABSOLUTE_THRESHOLD
 
 
 # ---------------------------------------------------------------------------
 # Apertura palec–kazalec
 # ---------------------------------------------------------------------------
+
+def _segment_grasp_events(aperture_norm, fps, min_event_duration_s=0.3):
+    """
+    Segment the aperture signal into individual open/close grasp cycles.
+
+    9HPT is a REPEATED cyclic test (~9 pick-up + ~9 insertion cycles), so a
+    single "time to global max aperture" over the whole recording is just
+    the timestamp of one (possibly atypical) cycle, not a characteristic
+    reach-to-open duration. Each event here is (start, peak): `start` is
+    the nearest preceding local minimum (hand most closed) and `peak` is
+    the following local maximum (hand most open) -- the within-cycle
+    opening phase whose duration GK2 measures, analogous to the peg-event
+    segmentation already used for DII in digit_independence_features.py.
+
+    Parameters
+    ----------
+    aperture_norm : np.ndarray [N]
+    fps : float
+    min_event_duration_s : float
+        Minimum spacing between consecutive peaks/troughs, and the
+        minimum prominence fraction used to reject noise-level wiggles.
+
+    Returns
+    -------
+    list of (start, peak) frame-index tuples, one per detected cycle.
+    """
+    N = len(aperture_norm)
+    min_frames = max(1, int(round(min_event_duration_s * fps)))
+    finite = np.isfinite(aperture_norm)
+    if finite.sum() < 2 * min_frames or N < 2 * min_frames:
+        return []
+
+    ap_range = float(np.nanmax(aperture_norm) - np.nanmin(aperture_norm))
+    if ap_range < 1e-9:
+        return []
+
+    ap = np.where(finite, aperture_norm, np.nanmin(aperture_norm))
+    prominence = 0.15 * ap_range
+
+    peaks, _ = find_peaks(ap, prominence=prominence, distance=min_frames)
+    troughs, _ = find_peaks(-ap, prominence=prominence, distance=min_frames)
+
+    events = []
+    for pk in peaks:
+        earlier_troughs = troughs[troughs < pk]
+        start = int(earlier_troughs[-1]) if len(earlier_troughs) else 0
+        if pk - start >= 1:
+            events.append((start, int(pk)))
+    return events
+
 
 def _compute_aperture(thumb_raw, index_raw):
     """
@@ -107,7 +163,7 @@ def compute_grasp_kinematics_features(thumb_interp, index_interp,
                                        thumb_smooth, fps=FPS,
                                        hand_length=None,
                                        absolute_threshold=PAUSE_ABSOLUTE_THRESHOLD,
-                                       min_frames=PAUSE_MIN_FRAMES_DYNHAMR):
+                                       min_frames=None):
     """
     Izračuna vse GK značilnice (GK1–GK5).
 
@@ -156,6 +212,19 @@ def compute_grasp_kinematics_features(thumb_interp, index_interp,
     [4] Brichetto et al. (2013) Neurodegener Dis Manag.
     """
     N = len(thumb_interp)
+    if min_frames is None:
+        min_frames = max(1, int(round(0.30 * fps)))
+    if N == 0 or len(index_interp) != N or len(thumb_smooth) != N:
+        return {
+            'GK1_max_aperture_m': np.nan,
+            'GK2_time_to_max_aperture_s': np.nan,
+            'GK3_rest_aperture_m': np.nan,
+            'GK4_cv_aperture': np.nan,
+            'GK5_aperture_speed_corr': np.nan,
+            '_normalized': False,
+            '_hand_length_m': hand_length,
+            '_n_grasp_events': 0,
+        }
 
     # Apertura na surovih koordinatah
     aperture = _compute_aperture(thumb_interp, index_interp)
@@ -170,13 +239,46 @@ def compute_grasp_kinematics_features(thumb_interp, index_interp,
     # ------------------------------------------------------------------
     # GK1: Maksimalna apertura
     # ------------------------------------------------------------------
-    gk1 = float(np.nanmax(aperture_norm))
+    if not np.any(np.isfinite(aperture_norm)):
+        return {
+            'GK1_max_aperture_m': np.nan,
+            'GK2_time_to_max_aperture_s': np.nan,
+            'GK3_rest_aperture_m': np.nan,
+            'GK4_cv_aperture': np.nan,
+            'GK5_aperture_speed_corr': np.nan,
+            '_normalized': normalized,
+            '_hand_length_m': hand_length,
+            '_n_grasp_events': 0,
+        }
+    # 95. percentil namesto surovega max() - en sam frame z napačnim
+    # sledenjem (MANO za trenutek zgreši prst) sicer vrže nanmax v
+    # fiziološko nesmiselno vrednost (opaženo razmerje do dolžine dlani
+    # tudi >8, kar bi pomenilo ~80 cm odprtino roke).
+    gk1 = float(np.nanpercentile(aperture_norm, 95))
 
     # ------------------------------------------------------------------
-    # GK2: Čas do maksimalne aperture (od začetka testa)
+    # GK2: Čas do maksimalne aperture -- POVPREČJE PO POSAMEZNIH PRIJEMIH
     # ------------------------------------------------------------------
-    max_idx = int(np.nanargmax(aperture_norm))
-    gk2 = float(max_idx / fps)
+    # 9HPT je ciklicen test (~9 prijemov + ~9 vstavljanj); "čas do
+    # globalnega maksimuma aperture" za CEL test je trenutek enega samega,
+    # morda nereprezentativnega (ali napačno sledenega) cikla. Namesto
+    # tega segmentiramo signal aperture na posamezne cikle odpiranja
+    # (_segment_grasp_events: prejšnji lokalni minimum -> naslednji
+    # lokalni maksimum) in GK2 porocamo kot povprečje trajanja odpiranja
+    # čez vse zaznane cikle.
+    grasp_events = _segment_grasp_events(aperture_norm, fps)
+    n_grasp_events = len(grasp_events)
+    if n_grasp_events >= 3:
+        event_times = [(pk - start) / fps for start, pk in grasp_events]
+        gk2 = float(np.mean(event_times))
+    else:
+        # Premalo zaznanih ciklov (prekratek/nenavaden posnetek) -- pade
+        # nazaj na prejšnjo robustno oceno za cel test.
+        reaching = np.flatnonzero(
+            np.isfinite(aperture_norm) & (aperture_norm >= gk1))
+        max_idx = int(reaching[0]) if len(reaching) > 0 \
+            else int(np.nanargmax(aperture_norm))
+        gk2 = float(max_idx / fps)
 
     # ------------------------------------------------------------------
     # GK3: Apertura med premori (mirovanje roke)
@@ -206,10 +308,12 @@ def compute_grasp_kinematics_features(thumb_interp, index_interp,
     # ------------------------------------------------------------------
     # GK5: Korelacija apertura–hitrost
     # ------------------------------------------------------------------
-    speed_clean = np.nan_to_num(speed_thumb[:N], nan=0.0)
-    ap_clean    = np.nan_to_num(aperture_norm, nan=np.nanmean(aperture_norm))
+    valid_corr = np.isfinite(speed_thumb[:N]) & np.isfinite(aperture_norm)
+    speed_clean = speed_thumb[:N][valid_corr]
+    ap_clean = aperture_norm[valid_corr]
 
-    if len(speed_clean) >= 10:
+    if (len(speed_clean) >= 10 and np.std(speed_clean) > 1e-12
+            and np.std(ap_clean) > 1e-12):
         r, _ = pearsonr(ap_clean, speed_clean)
         gk5  = float(r)
     else:
@@ -223,6 +327,7 @@ def compute_grasp_kinematics_features(thumb_interp, index_interp,
         'GK5_aperture_speed_corr':    gk5,
         '_normalized':                normalized,
         '_hand_length_m':             hand_length,
+        '_n_grasp_events':            n_grasp_events,
     }
 
 

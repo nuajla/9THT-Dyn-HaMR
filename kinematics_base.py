@@ -37,10 +37,10 @@ STRAIGHTNESS_MIN_VALID_RATIO = 0.3  # Minimalni delez veljavnih framov v oknu
 # 1. Trajectory validation and interpolation
 # ---------------------------------------------------------------------------
 
-def prepare_trajectory(points, valid=None):
+def prepare_trajectory(points, valid=None, max_gap_frames=5):
     """
     Prepare a trajectory for analysis:
-    - Fill short gaps with linear interpolation
+    - Fill only short, internal gaps with linear interpolation
     - Return interpolated raw coordinates and updated valid mask
 
     Parameters
@@ -49,6 +49,10 @@ def prepare_trajectory(points, valid=None):
         Raw 3D coordinates (x, y, z) for one landmark over time.
     valid : np.ndarray, shape [N], dtype bool, optional
         Boolean mask of valid frames. If None, all frames assumed valid.
+    max_gap_frames : int or None
+        Maximum number of consecutive invalid frames to interpolate. ``None``
+        interpolates every internal gap. Leading/trailing gaps are never
+        extrapolated.
 
     Returns
     -------
@@ -58,9 +62,16 @@ def prepare_trajectory(points, valid=None):
         Updated valid mask (unchanged — interpolated frames stay marked
         as originally invalid so callers can track provenance).
     """
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"Expected trajectory shape (N, 3), got {points.shape}")
     N = len(points)
     if valid is None:
         valid = np.ones(N, dtype=bool)
+    if len(valid) != N:
+        raise ValueError(f"valid mask length {len(valid)} does not match N={N}")
+    if max_gap_frames is not None and max_gap_frames < 0:
+        raise ValueError("max_gap_frames must be non-negative or None")
 
     valid = valid.copy()
     points_interp = points.copy().astype(float)
@@ -71,15 +82,34 @@ def prepare_trajectory(points, valid=None):
     if len(valid_idx) < 2:
         return points_interp, valid
 
+    # Identify invalid runs that are bounded by valid samples on both sides.
+    fill_mask = np.zeros(N, dtype=bool)
+    i = 0
+    while i < N:
+        if valid[i]:
+            i += 1
+            continue
+        start = i
+        while i < N and not valid[i]:
+            i += 1
+        end = i
+        is_internal = start > 0 and end < N
+        gap_len = end - start
+        if is_internal and (max_gap_frames is None or gap_len <= max_gap_frames):
+            fill_mask[start:end] = True
+
+    keep_mask = valid | fill_mask
     for axis in range(3):
         f_interp = interp1d(
             valid_idx,
             points[valid_idx, axis],
             kind='linear',
             bounds_error=False,
-            fill_value='extrapolate'
+            fill_value=np.nan,
         )
-        points_interp[:, axis] = f_interp(indices)
+        interpolated = f_interp(indices)
+        points_interp[fill_mask, axis] = interpolated[fill_mask]
+        points_interp[~keep_mask, axis] = np.nan
 
     return points_interp, valid
 
@@ -116,9 +146,18 @@ def smooth_trajectory(points, valid=None, window=SG_WINDOW, poly=SG_POLY):
     here should mark ALL frames as valid if interpolation has already been
     applied, so that smoothing covers the full continuous trajectory.
     """
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"Expected trajectory shape (N, 3), got {points.shape}")
+    if window <= poly or window % 2 == 0:
+        raise ValueError(
+            f"Savitzky-Golay window must be odd and > polyorder; "
+            f"got window={window}, poly={poly}")
     N = len(points)
     if valid is None:
         valid = np.ones(N, dtype=bool)
+    if len(valid) != N:
+        raise ValueError(f"valid mask length {len(valid)} does not match N={N}")
 
     smoothed = np.full((N, 3), np.nan)
 
@@ -189,15 +228,35 @@ def compute_derivatives(smoothed_points, fps=FPS):
         'jerk_vec'         : [N, 3]  vector jerk [m/s³]
         'jerk_mag'         : [N]     scalar jerk magnitude
     """
+    points = np.asarray(smoothed_points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"Expected trajectory shape (N, 3), got {points.shape}")
+    if not np.isfinite(fps) or fps <= 0:
+        raise ValueError(f"fps must be a positive finite number, got {fps}")
+
     dt = 1.0 / fps
+    N = len(points)
+    velocity_vec = np.full((N, 3), np.nan)
+    accel_vec = np.full((N, 3), np.nan)
+    jerk_vec = np.full((N, 3), np.nan)
 
-    velocity_vec = np.gradient(smoothed_points, dt, axis=0)
+    # Differentiate each continuous valid segment independently. This avoids
+    # creating artificial velocities/jerks across tracking gaps.
+    valid = ~np.any(np.isnan(points), axis=1)
+    for start, end in find_continuous_segments(valid):
+        if end - start < 4:
+            continue
+        segment = points[start:end]
+        edge_order = 2 if len(segment) >= 3 else 1
+        velocity = np.gradient(segment, dt, axis=0, edge_order=edge_order)
+        accel = np.gradient(velocity, dt, axis=0, edge_order=edge_order)
+        jerk = np.gradient(accel, dt, axis=0, edge_order=edge_order)
+        velocity_vec[start:end] = velocity
+        accel_vec[start:end] = accel
+        jerk_vec[start:end] = jerk
+
     velocity_mag = np.linalg.norm(velocity_vec, axis=1)
-
-    accel_vec = np.gradient(velocity_vec, dt, axis=0)
     accel_mag = np.linalg.norm(accel_vec, axis=1)
-
-    jerk_vec = np.gradient(accel_vec, dt, axis=0)
     jerk_mag = np.linalg.norm(jerk_vec, axis=1)
 
     return {

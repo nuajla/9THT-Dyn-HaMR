@@ -1,0 +1,3 @@
+file,error
+examtest-video-55-0-0-127_000300_world_results.npz,"No eligible hand slot passed QC for examtest-video-55-0-0-127_000300_world_results. Expected='right' (healthy_filename); slot=1:right,valid=1.000,continuous=1.000,hand_m=0.0239,activity=0.36406,wrist_path_m=5.184,qc=implausible_hand_length"
+examtest-video-63-0-0-143_000300_world_results.npz,"No eligible hand slot passed QC for examtest-video-63-0-0-143_000300_world_results. Expected='right' (healthy_filename); slot=1:right,valid=1.000,continuous=1.000,hand_m=0.0360,activity=0.20809,wrist_path_m=4.663,qc=implausible_hand_length"

@@ -1,5 +1,11 @@
 venv/
 __pycache__/
-*.pyc
-reconstructed_npz/
+*.npy
 *.npz
+*.pkl
+*.pt
+*.pth
+*.mp4
+reconstructed_npz/
+
+*.h264
