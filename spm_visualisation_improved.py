@@ -31,15 +31,19 @@ import os
 
 from patient_identity import apply_patient_identity
 
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parent
+
+
 warnings.filterwarnings("ignore")
 
 # =============================================================================
 # PATHS
 # =============================================================================
-NPZ_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
-CLINICAL_CSV = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_s_klinicnimi.csv"
-MANO_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\mano"
-OUTPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\spm"
+NPZ_DIR = str(ROOT / "reconstructed_npz")
+CLINICAL_CSV = str(ROOT / "outputs/features_s_klinicnimi.csv")
+MANO_DIR = str(ROOT / "mano")
+OUTPUT_DIR = str(ROOT / "outputs/spm")
 
 # =============================================================================
 # PARAMETERS

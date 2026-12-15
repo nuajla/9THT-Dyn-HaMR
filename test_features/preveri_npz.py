@@ -2,8 +2,12 @@ import numpy as np
 import pandas as pd
 from pathlib import Path
 
-NPZ_MAPA = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
-IZHOD_CSV = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\validacija_npz.csv"
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
+
+NPZ_MAPA = str(ROOT / "reconstructed_npz")
+IZHOD_CSV = str(ROOT / "validacija_npz.csv")
 
 FPS = 25.0
 PRAG = 0.80

@@ -22,7 +22,11 @@ import argparse
 import sys
 from pathlib import Path
 
-MANO_DIR  = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\mano"
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parent
+
+
+MANO_DIR  = str(ROOT / "mano")
 
 sys.path.insert(0, str(Path(__file__).parent))
 from compute_all_features import batch_process

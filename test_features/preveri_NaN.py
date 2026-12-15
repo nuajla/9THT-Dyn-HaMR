@@ -1,13 +1,17 @@
 import numpy as np
 from pathlib import Path
 
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
+
 '''koliko NaN vrednosti dobimo iz npz datotek Dyn-HaMR?
-Rezultati: (venv) PS C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR> python .\preveri_NaN.py
+Rezultati: (venv) PS ...> python .\preveri_NaN.py
 NaN delez pri Dyn-HaMR (n=38 rok):
   Mediana: 0.00%
   Max:     0.00%
   Min:     0.00%'''
-NPZ_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
+NPZ_DIR = str(ROOT / "reconstructed_npz")
 
 files = list(Path(NPZ_DIR).glob('*.npz'))
 nan_pct_list = []

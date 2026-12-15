@@ -22,12 +22,16 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from pathlib import Path
 
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parent
+
+
 
 # ============================================================================
 # NASTAVITVE
 # ============================================================================
 
-STATS_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\statistics"
+STATS_DIR = str(ROOT / "outputs/statistics")
 
 # Stevilo top znacilnic za prikaz
 TOP_N = 25

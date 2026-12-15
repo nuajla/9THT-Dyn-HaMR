@@ -13,11 +13,15 @@ import unicodedata
 import re
 from pathlib import Path
 
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parent
+
+
 # ── NASTAVI POTI ──────────────────────────────────────────────────────────────
-FEATURES_CSV  = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_patients.csv"
-MAPPING_EXCEL = r"C:\Users\ajlan\Downloads\patient_mapping.xlsx"  # <-- POPRAVI IME
-KLINICNI_CSV  = r"C:\Users\ajlan\Desktop\Magistrska naloga\patient_covariates_mean.csv"  # <-- POPRAVI IME
-IZHOD_CSV     = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_s_klinicnimi.csv"
+FEATURES_CSV  = str(ROOT / "outputs/features_patients.csv")
+MAPPING_EXCEL = str(Path.home() / "Downloads" / "patient_mapping.xlsx")  # <-- POPRAVI IME
+KLINICNI_CSV  = str(ROOT.parent / "patient_covariates_mean.csv")  # <-- POPRAVI IME
+IZHOD_CSV     = str(ROOT / "outputs/features_s_klinicnimi.csv")
 
 # Stolpci v Excel mappingu (popravi če se razlikujeta)
 MAPPING_ID_COL   = "Patient ID"

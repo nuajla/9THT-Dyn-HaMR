@@ -30,11 +30,15 @@ from gamlss_features_normative import (
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from patient_identity import apply_patient_identity  # noqa: E402
 
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
+
 # ---------------------------------------------------------------
 # 0) Poti
 # ---------------------------------------------------------------
-REF_DIR = Path(r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\Referencne krivulje")
-OUT_DIR = Path(r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs")
+REF_DIR = ROOT / "Referencne krivulje"
+OUT_DIR = ROOT / "outputs"
 
 HEALTHY_FEATURES_CSV = REF_DIR / "features_healthy_25fps_antialias.csv"
 HEALTHY_METADATA_CSV = REF_DIR / "healthy_patients.csv"

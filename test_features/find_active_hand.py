@@ -26,9 +26,14 @@ import numpy as np
 import glob
 import os
 import pandas as pd
+from pathlib import Path
 
-INPUT_DIR  = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
-OUTPUT_CSV = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\diagnostika_izbira_finger_range.csv"
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
+
+INPUT_DIR  = str(ROOT / "reconstructed_npz")
+OUTPUT_CSV = str(ROOT / "diagnostika_izbira_finger_range.csv")
 
 
 def compute_valid_mask(points, jump_threshold=0.5):
@@ -232,7 +237,7 @@ import pandas as pd
 from scipy.signal import find_peaks
 from scipy.fft import rfft, rfftfreq
 
-INPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
+INPUT_DIR = str(ROOT / "reconstructed_npz")
 FPS = 25.0
 
 def hand_activity_signals(trans_slot, pose_slot, fps=FPS):

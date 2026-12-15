@@ -66,6 +66,10 @@ from sklearn.preprocessing import SplineTransformer
 from ondil.estimators import OnlineDistributionalRegression
 from ondil.distributions import LogNormal
 
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
+
 # ---------------------------------------------------------------
 # 0) Nastavitve
 # ---------------------------------------------------------------
@@ -77,7 +81,7 @@ VALUE_COL = "duration"
 # Mapa, kamor se shranijo VSI izhodi (merged CSV, krivulje, grafi, percentili)
 # IN kjer privzeto isce vhodne CSV-je (glej main spodaj). Path sam poskrbi
 # za pravilno sestavljanje poti - ni vec potrebe po rocnem "r" pred nizom.
-OUTPUT_DIR = Path(r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\Referencne krivulje")
+OUTPUT_DIR = ROOT / "Referencne krivulje"
 
 # Fiziolosko verjetna meja za skupni cas izvedbe 9-HPT (v sekundah).
 # Cilj: ujeti OCITNE artefakte/napake pri zaznavi zacetka-konca trial-a

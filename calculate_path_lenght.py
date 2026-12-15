@@ -1,9 +1,14 @@
 import numpy as np
 import glob, os
 import pandas as pd
+from pathlib import Path
 
-INPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
-OUTPUT_CSV = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\diagnostika_izbira_roke.csv"
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parent
+
+
+INPUT_DIR = str(ROOT / "reconstructed_npz")
+OUTPUT_CSV = str(ROOT / "diagnostika_izbira_roke.csv")
 FPS = 25.0
 MAX_SPEED_MPS = 2.0
 

@@ -29,11 +29,16 @@ import warnings
 import os
 
 from patient_identity import apply_patient_identity
+from pathlib import Path
+
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parent
+
 warnings.filterwarnings("ignore")
 
 # ── PATHS ─────────────────────────────────────────────────────────────────────
-INPUT_CSV  = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_s_klinicnimi.csv"
-OUTPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\statistics"
+INPUT_CSV  = str(ROOT / "outputs/features_s_klinicnimi.csv")
+OUTPUT_DIR = str(ROOT / "outputs/statistics")
 MIN_N      = 30   # minimalno število pacientov na značilko (usklajeno z referenco)
 # Pricakovano stevilo oseb po izlocitvi druge seje iste osebe (excluded_sessions.csv)
 EXPECTED_N_EDSS     = 168   # Spearman EDSS

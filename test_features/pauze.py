@@ -1,7 +1,12 @@
 import pandas as pd
 from scipy.stats import spearmanr
+from pathlib import Path
 
-df = pd.read_csv(r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features_s_klinicnimi.csv")
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
+
+df = pd.read_csv(str(ROOT / "outputs/features_s_klinicnimi.csv"))
 sub = df[['hand_O3_median_rotation_speed', 'edss', 'cogeval']].dropna()
 r_edss, p_edss = spearmanr(sub['hand_O3_median_rotation_speed'], sub['edss'])
 r_cog, p_cog = spearmanr(sub['hand_O3_median_rotation_speed'], sub['cogeval'])

@@ -1,34 +1,22 @@
 r"""
 Starostno odvisne GAMLSS norme za kinematicne znacilnice zdravih oseb.
 
-Skripta prebere ``features_healthy.csv``, ga prek ID-ja v imenu posnetka
-poveze z ``healthy_patients.csv`` in zgradi ENOTEN normativni model za
-vsako znacilnico, pri cemer so podatki ZDRUZENI (ne glede na dominantnost
-roke). Ponovitve iste osebe pred fitom povpreci, zato posameznik z vec 
-posnetki nima vecje teze.
-
-UTEMELJITEV ZDRUŽITVE PODATKOV (za uporabo v magistrski nalogi):
-----------------------------------------------------------------
-"Zaradi majhnega vzorca ločevanje na dominantno in nedominantno roko nima 
-statističnega smisla, saj število meritev posamezni starostni skupini ne 
-bi zadostovalo za stabilen GAMLSS fit. Zato se za vsakega preiskovanca 
-izračuna enotno povprečje vseh veljavnih meritev (leva + desna roka). 
-To zagotavlja najbolj zanesljivo oceno posameznikove dejanske motorične 
-zmogljivosti in poveča število podatkovnih točk za gradnjo normativnega 
-modela. Število vključenih preiskovancev po starostnih skupinah je 
-prikazano v Tabela X (oz. Slika Y) in potrjuje ustrezno porazdelitev 
-vzorca."
-----------------------------------------------------------------
+Skripta prebere ``features_healthy_25fps.csv``, ga prek ID-ja v imenu
+posnetka poveze z ``healthy_patients.csv`` in zgradi en normativni model za
+vsako znacilnico. Meritve leve in desne roke so zdruzene: zaradi majhnega
+vzorca loceni modeli za dominantno in nedominantno roko ne bi bili stabilni.
+Vse veljavne meritve iste osebe (obe roki, vse ponovitve) se pred fitom
+povprecijo, zato posameznik z vec posnetki nima vecje teze.
 
 Modeli temeljijo samo na lokalnih meritvah zdravih oseb. Skripta ne nalaga,
 ne primerja in ne prikazuje norm iz drugih raziskav.
 
-Privzeti izhod je podmapa ``normative_features``:
+Privzeti izhod je podmapa ``normative_features_combinedRandL``:
 
 * ``model_summary.csv`` - uspesni in preskoceni modeli z razlogom,
 * ``centile_curves.csv`` - vse starostne centilne krivulje (long format),
 * ``subject_percentiles.csv`` - percentil in normativni z za vsako osebo,
-* ``patient_averages.csv`` - vhod v modele po povprecenju ponovitev (L+D),
+* ``patient_averages.csv`` - vhod v modele po povprecenju (L+D),
 * ``plots/<znacilnica>__combined.png`` - normativni grafi.
 
 Uporaba::
@@ -139,12 +127,12 @@ def load_and_prepare(
     metadata = pd.read_csv(metadata_csv, low_memory=False)
 
     if "file" not in features:
-        raise ValueError("V features_healthy.csv manjka stolpec 'file'.")
-    required_meta = {"id", "patient", "age", "gender", "dominant_hand"}
+        raise ValueError(f"V {features_csv.name} manjka stolpec 'file'.")
+    required_meta = {"id", "patient", "age", "gender"}
     missing_meta = required_meta - set(metadata.columns)
     if missing_meta:
         raise ValueError(
-            f"V healthy_patients.csv manjkajo stolpci: {sorted(missing_meta)}"
+            f"V {metadata_csv.name} manjkajo stolpci: {sorted(missing_meta)}"
         )
     if metadata["id"].duplicated().any():
         raise ValueError("Stolpec healthy_patients.id mora biti enolicen.")
@@ -173,7 +161,6 @@ def load_and_prepare(
     meta["id"] = pd.to_numeric(meta["id"], errors="raise").astype(int)
     meta["patient"] = pd.to_numeric(meta["patient"], errors="raise").astype(int)
     meta["age"] = pd.to_numeric(meta["age"], errors="coerce")
-    meta["dominant_hand"] = meta["dominant_hand"].astype(str).str.strip().str.upper()
 
     merged = features.merge(
         meta,
@@ -199,11 +186,11 @@ def load_and_prepare(
     n_qc_excluded = int((~qc_mask).sum())
     merged = merged.loc[qc_mask].copy()
 
-    # NOV PRISTOP: Povprecenje SAMO po preiskovancu (patient), brez delitve na roko.
-    # S tem zdruzimo meritve leve in desne roke v eno samo robustno vrednost.
+    # Povprecenje po preiskovancu: meritve leve in desne roke ter vse ponovitve
+    # se zdruzijo v eno vrednost na osebo.
     agg = {column: "mean" for column in feature_columns}
     agg.update({"age": "first", "gender": "first", "file": "count"})
-    
+
     averaged = (
         merged.groupby(["patient"], as_index=False)
         .agg(agg)
@@ -211,7 +198,7 @@ def load_and_prepare(
         .sort_values(["patient"])
         .reset_index(drop=True)
     )
-    
+
     stats = {
         "raw_rows": len(features),
         "qc_excluded_rows": n_qc_excluded,
@@ -307,7 +294,7 @@ def plot_curves(
     ax.plot(curves["age"], curves["p75"], color="#4C78A8", lw=1.0)
     ax.set_xlabel("Starost (leta)")
     ax.set_ylabel(feature)
-    ax.set_title(f"Normativna krivulja")
+    ax.set_title("Normativna krivulja")
     ax.legend(fontsize=8)
     ax.grid(alpha=0.15)
     fig.tight_layout()
@@ -331,24 +318,24 @@ def run_models(
 
     total = len(feature_columns)
     completed = 0
-    
+
     for feature in feature_columns:
         completed += 1
         sub = averaged.loc[
             :, ["patient", "age", "gender", "n_recordings", feature]
         ].dropna(subset=["age", feature]).copy()
-        
+
         n = len(sub)
         n_unique_ages = int(sub["age"].nunique())
         n_unique_values = int(sub[feature].nunique())
-        
+
         base = {
             "feature": feature,
             "n": n,
             "n_unique_ages": n_unique_ages,
             "n_unique_values": n_unique_values,
         }
-        
+
         if n < min_observations:
             summaries.append({**base, "status": "skipped", "reason": f"N < {min_observations}"})
             continue
@@ -365,8 +352,6 @@ def run_models(
             )
             age_grid = np.linspace(sub["age"].min(), sub["age"].max(), 200)
             curves = predict_curves(model, spline, distribution, age_grid)
-            
-            # Stolpec "hand" vec ni potreben, saj so podatki zdruzeni
             curves.insert(0, "feature", feature)
             all_curves.append(curves)
 
@@ -432,17 +417,15 @@ def main() -> None:
         args.features_csv, args.metadata_csv, args.features
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Posodobljeno ime datoteke (brez "hand")
     averaged.to_csv(args.output_dir / "patient_averages.csv", index=False)
-    
+
     print(
         f"Vhod: {input_stats['raw_rows']} posnetkov; "
         f"QC izlocenih: {input_stats['qc_excluded_rows']}; "
         f"po povprecenju (zdruzene roke): {input_stats['averaged_rows']} preiskovancev; "
         f"znacilnic: {len(feature_columns)}."
     )
-    
+
     summary = run_models(
         averaged, feature_columns, args.output_dir, args.min_observations
     )

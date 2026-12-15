@@ -9,3 +9,6 @@ __pycache__/
 reconstructed_npz/
 
 *.h264
+
+# osebni podatki preiskovancev
+Referencne krivulje/Patient-*.csv

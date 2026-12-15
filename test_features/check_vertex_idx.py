@@ -5,6 +5,11 @@ import sys
 import pickle
 import numpy as np
 from types import ModuleType
+from pathlib import Path
+
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
 
 # --- CHUMPY BYPASS ---
 # Ustvarimo lažni chumpy modul, da pickle ne pokvari nalaganja
@@ -30,8 +35,8 @@ def load_mano_raw(pkl_path):
         data = pickle.load(f, encoding='latin1')
     return data
 
-path_right = r'C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\mano\MANO_RIGHT.pkl'
-path_left  = r'C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\mano\MANO_LEFT.pkl'
+path_right = str(ROOT / "mano/MANO_RIGHT.pkl")
+path_left  = str(ROOT / "mano/MANO_LEFT.pkl")
 
 print("=== DESNA ROKA ===")
 rhand = load_mano_raw(path_right)

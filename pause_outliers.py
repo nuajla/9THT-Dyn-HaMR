@@ -1,5 +1,10 @@
 import pandas as pd
-df = pd.read_csv(r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\outputs\features.csv")
+from pathlib import Path
+
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parent
+
+df = pd.read_csv(str(ROOT / "outputs/features.csv"))
 
 # Outlierji
 outliers = df[['file', 'hand_thumb_P1_pause_count', 'hand_test_duration_s']].copy()

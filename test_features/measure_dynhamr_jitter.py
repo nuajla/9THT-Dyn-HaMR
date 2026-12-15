@@ -27,9 +27,13 @@ import pandas as pd
 from pathlib import Path
 import traceback
 
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
 
-NPZ_DIR    = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
-MANO_DIR   = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\mano"
+
+
+NPZ_DIR    = str(ROOT / "reconstructed_npz")
+MANO_DIR   = str(ROOT / "mano")
 OUTPUT_CSV = "jitter_measurement.csv"
 FPS        = 25.0
 

@@ -1,7 +1,12 @@
 import numpy as np
 import glob, os
+from pathlib import Path
 
-INPUT_DIR = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz"
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
+
+INPUT_DIR = str(ROOT / "reconstructed_npz")
 files = sorted(glob.glob(os.path.join(INPUT_DIR, "**", "*.npz"), recursive=True))
 if not files:
     files = sorted(glob.glob(os.path.join(INPUT_DIR, "*.npz")))

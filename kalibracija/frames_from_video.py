@@ -1,7 +1,12 @@
 import cv2
 import os
+from pathlib import Path
 
-video_path = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\kalibracija\kalibracija kamere.mp4"
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parents[1]
+
+
+video_path = str(ROOT / "kalibracija/kalibracija kamere.mp4")
 output_dir = "frames"
 
 os.makedirs(output_dir, exist_ok=True)

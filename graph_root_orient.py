@@ -1,7 +1,12 @@
 import numpy as np
 import matplotlib.pyplot as plt
+from pathlib import Path
 
-PATH = r"C:\Users\ajlan\Desktop\Magistrska naloga\Analyse Dyn-HaMR\reconstructed_npz\patient_018camP_2_20231207_09_59_17_000300_world_results.npz"
+# Korenska mapa projekta (vse poti so relativne nanjo)
+ROOT = Path(__file__).resolve().parent
+
+
+PATH = str(ROOT / "reconstructed_npz/patient_018camP_2_20231207_09_59_17_000300_world_results.npz")
 
 def axisangle_to_rotmat(aa):
     angle = np.linalg.norm(aa)
